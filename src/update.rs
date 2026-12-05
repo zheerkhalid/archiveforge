@@ -1,0 +1,174 @@
+//! Changing an existing archive: adding (or replacing) items, and removing
+//! items.
+//!
+//! Zip archives are rewritten by copying the untouched entries' compressed
+//! bytes as they are (fast, and encrypted entries stay encrypted). Other
+//! formats are unpacked to a temporary folder and packed again with the
+//! same password. The original is only replaced once the new archive is
+//! complete.
+
+use crate::create::{self, CreateOptions, Item};
+use crate::extract::{self, Collision, ExtractOptions, FolderMode, Prompt};
+use crate::formats::{self, OpenOptions};
+use crate::model::{ArcError, ArcResult, Control, Format};
+use std::fs;
+use std::path::Path;
+
+/// Whether ArchiveForge can change archives of this format.
+pub fn can_update(format: Format) -> bool {
+    matches!(format, Format::Zip | Format::SevenZ) || format.is_tar()
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+fn under(name: &str, prefix: &str) -> bool {
+    let n = name.trim_end_matches('/');
+    let p = prefix.trim_end_matches('/');
+    same_name(n, p) || (n.len() > p.len() && n[..p.len()].eq_ignore_ascii_case(p) && n.as_bytes()[p.len()] == b'/')
+}
+
+/// Adds `items` to `archive` (items with the same name replace the old
+/// ones) and removes entries under `remove`. `base` puts the new items in a
+/// folder of the archive. `opts` gives the compression for new items; its
+/// format is ignored (the archive keeps its own).
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite(
+    archive: &Path,
+    items: &[Item],
+    base: Option<&str>,
+    remove: &[String],
+    opts: &CreateOptions,
+    password: Option<String>,
+    prompt: &dyn Prompt,
+    ctl: &Control,
+) -> ArcResult<()> {
+    let d = formats::detect(archive)?;
+    if !can_update(d.format) {
+        return Err(ArcError::Unsupported(format!(
+            "{} archives cannot be changed; extract and create a new archive instead.",
+            d.format
+        )));
+    }
+    if d.volumes.len() > 1 || d.offset > 0 {
+        return Err(ArcError::Unsupported(
+            "Split archives and self-extracting programs cannot be changed.".into(),
+        ));
+    }
+    let items: Vec<Item> = items
+        .iter()
+        .map(|i| {
+            let mut i = i.clone();
+            if let Some(b) = base.filter(|b| !b.is_empty()) {
+                i.name = format!("{}/{}", b.trim_end_matches('/'), i.name);
+            }
+            i
+        })
+        .collect();
+    let mut opts = opts.clone();
+    opts.format = d.format;
+    opts.split = None;
+    opts.sfx = false;
+    if d.format == Format::Zip {
+        return rewrite_zip(archive, &items, remove, &opts, ctl);
+    }
+
+    // Unpack, change, pack again.
+    let mut reader = formats::open(archive, &OpenOptions { password: password.clone(), codepage: None })?;
+    let work = crate::sys::work_dir("update");
+    let result = (|| -> ArcResult<()> {
+        fs::create_dir_all(&work)?;
+        let mut xo = ExtractOptions::new(&work);
+        xo.folder = FolderMode::Never;
+        xo.collision = Collision::Rename;
+        xo.password = password.clone();
+        xo.keep_web_mark = false;
+        let keep: Vec<usize> = reader
+            .info()
+            .entries
+            .iter()
+            .filter(|e| !remove.iter().any(|r| under(&e.path, r)))
+            .filter(|e| !items.iter().any(|i| same_name(&i.name, &e.path)))
+            .map(|e| e.id)
+            .collect();
+        xo.only = Some(keep);
+        let rep = extract::extract(reader.as_mut(), &xo, prompt, &Control::new())?;
+        let used_password = rep.password.or(password.clone());
+        // Everything now in `work`, by its archive name.
+        let mut all = Vec::new();
+        let mut children: Vec<_> = fs::read_dir(&work)?.flatten().map(|e| e.path()).collect();
+        children.sort();
+        let (mut existing, _) = create::plan(&children, &CreateOptions::default())?;
+        all.append(&mut existing);
+        all.extend(items.iter().cloned());
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.dedup_by(|a, b| same_name(&a.name, &b.name));
+        let mut o = opts.clone();
+        if o.password.is_none() {
+            o.password = used_password;
+        }
+        let tmp = archive.with_extension("afnew");
+        let made = create::create(&tmp, &all, &o, ctl);
+        match made {
+            Ok(_) => {
+                create::replace_file(&tmp, archive)?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+fn rewrite_zip(archive: &Path, items: &[Item], remove: &[String], opts: &CreateOptions, ctl: &Control) -> ArcResult<()> {
+    let map = crate::formats::zipfmt::map_zip_err;
+    let mut src = zip::ZipArchive::new(fs::File::open(archive)?).map_err(map)?;
+    let tmp = create::temp_name(archive);
+    let result = (|| -> ArcResult<()> {
+        let out = std::io::BufWriter::new(fs::File::create(&tmp)?);
+        let mut zw = zip::ZipWriter::new(out);
+        // Folders the new items need, which the archive may lack.
+        for i in 0..src.len() {
+            ctl.check()?;
+            let f = src.by_index_raw(i).map_err(map)?;
+            let name = String::from_utf8_lossy(f.name_raw()).replace('\\', "/");
+            if remove.iter().any(|r| under(&name, r)) || items.iter().any(|it| same_name(&it.name, &name)) {
+                continue;
+            }
+            zw.raw_copy_file(f).map_err(map)?;
+        }
+        create::add_to_zip(&mut zw, items, opts, ctl)?;
+        let mut w = zw.finish().map_err(map)?;
+        std::io::Write::flush(&mut w)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            drop(src);
+            create::replace_file(&tmp, archive)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_matching() {
+        assert!(same_name("Docs/A.txt", "docs/a.txt"));
+        assert!(under("docs/a.txt", "docs"));
+        assert!(under("docs", "docs/"));
+        assert!(!under("docsx/a.txt", "docs"));
+    }
+}

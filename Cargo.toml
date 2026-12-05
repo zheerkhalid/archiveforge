@@ -1,0 +1,85 @@
+[package]
+name = "archiveforge"
+version = "1.0.0"
+edition = "2021"
+description = "Open, browse, extract and create archives (zip, 7z, rar, tar, gz, xz, zst, cab, iso) safely and easily"
+authors = ["Zheer Khalid (https://zheer.dev)"]
+homepage = "https://zheer.dev"
+repository = "https://github.com/zheerkhalid/archiveforge"
+license = "MIT"
+
+[lib]
+name = "archiveforge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ArchiveForge"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = { version = "0.15", default-features = false }
+winreg = "0.52"
+zip = { version = "9", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "lzma", "xz", "aes-crypto", "time"] }
+sevenz-rust2 = { version = "0.27", features = ["compress", "aes256", "util", "deflate", "bzip2", "ppmd"] }
+tar = { version = "0.4", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.26", features = ["xz", "std"] }
+zstd = { version = "0.14", features = ["zstdmt"] }
+lz4_flex = { version = "0.14", features = ["frame"] }
+cab = "0.6"
+unrar = "0.5"
+blake3 = "1.8"
+sha2 = "0.11"
+crc32fast = "1"
+encoding_rs = "0.8"
+globset = { version = "0.4", default-features = false }
+raw-window-handle = "0.6"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Mapi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+tiny-skia = "0.11"
+embed-resource = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+# Unwind (not abort): a third-party reader that panics on a hostile archive
+# is caught and reported as a damaged archive (see formats::guard).
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

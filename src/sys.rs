@@ -1,0 +1,274 @@
+//! Small Windows helpers: the console for command-line use, opening things
+//! with their default program, showing a file in Explorer, and the
+//! single-instance guard.
+
+use std::path::Path;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Console::{
+    AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_HANDLE,
+    STD_OUTPUT_HANDLE,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+/// NUL-terminated UTF-16 copy of a string.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn std_handle_usable(which: STD_HANDLE) -> bool {
+    match GetStdHandle(which) {
+        Ok(h) => !h.0.is_null() && !h.is_invalid(),
+        Err(_) => false,
+    }
+}
+
+/// The release build is a windowed program without a console. When it is
+/// started from a terminal for a command (`--show`, `--clean`, `--selftest`),
+/// this connects its output to that terminal. Redirected output is left alone.
+pub fn attach_parent_console() {
+    // SAFETY: console API calls with constant arguments; a handle opened here
+    // is handed over to the process's standard handle table.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if std_handle_usable(which) {
+                continue;
+            }
+            if let Ok(console) = CreateFileW(
+                w!("CONOUT$"),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                HANDLE::default(),
+            ) {
+                let _ = SetStdHandle(which, console);
+            }
+        }
+    }
+}
+
+fn shell_open(file: &str, params: &str) -> Result<(), String> {
+    let f = wide(file);
+    let p = wide(params);
+    // SAFETY: NUL-terminated strings that outlive the call.
+    let r = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(f.as_ptr()),
+            if params.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(p.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if r.0 as usize > 32 {
+        Ok(())
+    } else {
+        Err(format!("Windows could not open \"{file}\"."))
+    }
+}
+
+/// Opens a file, folder or web address with its default program. Web
+/// addresses are only ever opened when the user clicks something.
+pub fn open(target: &str) -> Result<(), String> {
+    shell_open(target, "")
+}
+
+/// Shows a file selected in an Explorer window.
+pub fn show_in_explorer(path: &Path) -> Result<(), String> {
+    shell_open("explorer.exe", &format!("/select,\"{}\"", path.display()))
+}
+
+/// Holds the named mutex that marks the running window.
+pub struct InstanceGuard(HANDLE);
+
+// SAFETY: a mutex handle may be closed from any thread.
+unsafe impl Send for InstanceGuard {}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: the handle was created by `single_instance` and is closed once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Claims a named mutex. `None` means another ArchiveForge window holds it.
+pub fn single_instance(name: &str) -> Option<InstanceGuard> {
+    let name = wide(name);
+    // SAFETY: creating a named mutex; the name outlives the call.
+    unsafe {
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(InstanceGuard(handle))
+    }
+}
+
+
+/// The folder for ArchiveForge's temporary files (`%TEMP%\ArchiveForge`).
+pub fn temp_root() -> std::path::PathBuf {
+    // Tests (and anyone who wants it elsewhere) can move it.
+    let dir = match std::env::var_os("ARCHIVEFORGE_TEMP").filter(|d| !d.is_empty()) {
+        Some(d) => std::path::PathBuf::from(d),
+        None => std::env::temp_dir().join("ArchiveForge"),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// A new, empty working folder under [`temp_root`], unique even for jobs
+/// that start in the same second.
+pub fn work_dir(tag: &str) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = temp_root().join(format!("{tag}-{}-{n}-{}", std::process::id(), crate::util::now_unix()));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Removes temporary folders left by earlier runs that ended abruptly
+/// (older than a day, so a second running copy is not disturbed).
+pub fn clean_stale_temp() {
+    let Ok(rd) = std::fs::read_dir(temp_root()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs() > 86_400)
+            .unwrap_or(false);
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Moves files to the Recycle Bin (used for "delete the archive after
+/// extracting"), so a mistake can be undone.
+pub fn recycle(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+    if paths.is_empty() {
+        return Ok(());
+    }
+    // A double-NUL-terminated list.
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend(p.as_os_str().to_string_lossy().encode_utf16());
+        list.push(0);
+    }
+    list.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(list.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: the list outlives the call.
+    let r = unsafe { SHFileOperationW(&mut op) };
+    if r == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else {
+        Err("The archive could not be moved to the Recycle Bin.".into())
+    }
+}
+
+/// Flashes the taskbar button until the window is brought to the front
+/// (a finished job while the user is elsewhere).
+pub fn flash_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: HWND(hwnd as *mut _),
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    // SAFETY: a plain struct for a window handle owned by this process.
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+/// Shows a Windows notification (a balloon from a temporary notification
+/// area icon, which Windows 10 and 11 show as a toast). Nothing is
+/// registered with Windows.
+pub fn notify(hwnd: isize, title: &str, text: &str) {
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+    if hwnd == 0 {
+        return;
+    }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(hwnd as *mut _),
+        uID: 0xA4F0,
+        uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    // SAFETY: loading the program's own icon (resource 1) or a stock icon.
+    unsafe {
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        nid.hIcon = LoadIconW(module, PCWSTR(1 as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default();
+    }
+    let copy = |dst: &mut [u16], s: &str| {
+        let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+        dst[..w.len()].copy_from_slice(&w);
+        dst[w.len()] = 0;
+    };
+    copy(&mut nid.szTip, "ArchiveForge");
+    copy(&mut nid.szInfoTitle, title);
+    copy(&mut nid.szInfo, text);
+    // SAFETY: the struct is fully initialised; the icon is removed again
+    // after a while on another thread.
+    unsafe {
+        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            let raw_hwnd = hwnd;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                let gone = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: HWND(raw_hwnd as *mut _),
+                    uID: 0xA4F0,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &gone);
+            });
+        }
+    }
+}

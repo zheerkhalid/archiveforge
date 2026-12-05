@@ -1,0 +1,200 @@
+ArchiveForge
+Copyright (c) 2026 Zheer Khalid. Released under the MIT License (see LICENSE).
+
+ArchiveForge is built with the open-source libraries below. Each keeps its own
+licence; the full texts are in the source of each crate (https://crates.io).
+The complete dependency tree (about 215 crates) uses only permissive licences:
+MIT, Apache-2.0, BSD-2/3-Clause, Zlib, Unlicense, CC0, MIT-0, bzip2-1.0.6,
+OFL-1.1 and the Ubuntu Font Licence (fonts). Nothing is under the GPL.
+
+Main libraries
+==============
+
+eframe / egui / epaint 0.31
+    Licence: MIT OR Apache-2.0
+    https://github.com/emilk/egui
+
+epaint_default_fonts (Ubuntu-Light, Hack, emoji-icon-font, Noto Emoji) 0.31
+    Licence: (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0
+    https://github.com/emilk/egui
+
+image 0.25
+    Licence: MIT OR Apache-2.0
+    https://github.com/image-rs/image
+
+serde / serde_json 1
+    Licence: MIT OR Apache-2.0
+    https://github.com/serde-rs
+
+rfd 0.15
+    Licence: MIT
+    https://github.com/PolyMeilex/rfd
+
+winreg 0.52
+    Licence: MIT
+    https://github.com/gentoo90/winreg-rs
+
+zip 9
+    Licence: MIT
+    https://github.com/zip-rs/zip2
+
+sevenz-rust2 0.27
+    Licence: Apache-2.0
+    https://github.com/hasenbanck/sevenz-rust
+
+lzma-rust2 0.25
+    Licence: Apache-2.0
+    https://github.com/hasenbanck/lzma-rust2
+
+ppmd-rust 1.5
+    Licence: CC0-1.0 OR MIT-0
+    https://github.com/hasenbanck/ppmd-rust
+
+tar 0.4
+    Licence: MIT OR Apache-2.0
+    https://github.com/composefs/tar-rs
+
+flate2 1
+    Licence: MIT OR Apache-2.0
+    https://github.com/rust-lang/flate2-rs
+
+zlib-rs 0.6
+    Licence: Zlib
+    https://github.com/trifectatechfoundation/zlib-rs
+
+bzip2 0.6
+    Licence: MIT OR Apache-2.0
+    https://github.com/trifectatechfoundation/bzip2-rs
+
+libbz2-rs-sys 0.2
+    Licence: bzip2-1.0.6
+    https://github.com/trifectatechfoundation/libbzip2-rs
+
+zstd / zstd-safe 0.14
+    Licence: BSD-3-Clause
+    https://github.com/gyscos/zstd-rs
+
+zstd-sys (Zstandard C library) 2.2
+    Licence: BSD-3-Clause AND BSD-2-Clause
+    https://github.com/facebook/zstd
+
+lz4_flex 0.14
+    Licence: MIT
+    https://github.com/pseitz/lz4_flex
+
+deflate64 0.1
+    Licence: MIT
+    https://github.com/anatawa12/deflate64-rs
+
+cab 0.6
+    Licence: MIT
+    https://github.com/mdsteele/rust-cab
+
+unrar / unrar_sys 0.5
+    Licence: MIT OR Apache-2.0 (bindings); UnRAR licence (bundled C++ source, below)
+    https://github.com/muja/unrar.rs
+
+aes / pbkdf2 / hmac / sha1 / sha2 0.9-0.13
+    Licence: MIT OR Apache-2.0
+    https://github.com/RustCrypto
+
+blake3 1.8
+    Licence: CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
+    https://github.com/BLAKE3-team/BLAKE3
+
+crc32fast 1
+    Licence: MIT OR Apache-2.0
+    https://github.com/srijs/rust-crc32fast
+
+encoding_rs 0.8
+    Licence: (Apache-2.0 OR MIT) AND BSD-3-Clause
+    https://github.com/hsivonen/encoding_rs
+
+globset 0.4
+    Licence: Unlicense OR MIT
+    https://github.com/BurntSushi/ripgrep
+
+time 0.3
+    Licence: MIT OR Apache-2.0
+    https://github.com/time-rs/time
+
+raw-window-handle 0.6
+    Licence: MIT OR Apache-2.0 OR Zlib
+    https://github.com/rust-windowing/raw-window-handle
+
+windows 0.58
+    Licence: MIT OR Apache-2.0
+    https://github.com/microsoft/windows-rs
+
+tiny-skia (build only) 0.11
+    Licence: BSD-3-Clause
+    https://github.com/RazrFalcon/tiny-skia
+
+embed-resource (build only) 2.5
+    Licence: MIT
+    https://github.com/nabijaczleweli/rust-embed-resource
+
+
+RAR extraction
+==============
+
+RAR archives are read with the UnRAR source code by Alexander L. Roshal,
+bundled through the unrar_sys crate. Its licence allows using it to
+extract RAR archives and forbids using it to create a RAR-compatible
+compressor; ArchiveForge only extracts RAR and never creates it.
+
+----- UnRAR licence -----
+
+******    *****   ******   UnRAR - free utility for RAR archives
+ **   **  **   **  **   **  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ ******   *******  ******    License for use and distribution of
+ **   **  **   **  **   **   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ **   **  **   **  **   **         FREE portable version
+                                   ~~~~~~~~~~~~~~~~~~~~~
+
+      The source code of UnRAR utility is freeware. This means:
+
+   1. All copyrights to RAR and the utility UnRAR are exclusively
+      owned by the author - Alexander Roshal.
+
+   2. UnRAR source code may be used in any software to handle
+      RAR archives without limitations free of charge, but cannot be
+      used to develop RAR (WinRAR) compatible archiver and to
+      re-create RAR compression algorithm, which is proprietary.
+      Distribution of modified UnRAR source code in separate form
+      or as a part of other software is permitted, provided that
+      full text of this paragraph, starting from "UnRAR source code"
+      words, is included in license, or in documentation if license
+      is not available, and in source code comments of resulting package.
+
+   3. The UnRAR utility may be freely distributed. It is allowed
+      to distribute UnRAR inside of other software packages.
+
+   4. THE RAR ARCHIVER AND THE UnRAR UTILITY ARE DISTRIBUTED "AS IS".
+      NO WARRANTY OF ANY KIND IS EXPRESSED OR IMPLIED.  YOU USE AT 
+      YOUR OWN RISK. THE AUTHOR WILL NOT BE LIABLE FOR DATA LOSS, 
+      DAMAGES, LOSS OF PROFITS OR ANY OTHER KIND OF LOSS WHILE USING
+      OR MISUSING THIS SOFTWARE.
+
+   5. Installing and using the UnRAR utility signifies acceptance of
+      these terms and conditions of the license.
+
+   6. If you don't agree with terms of the license you must remove
+      UnRAR files from your storage devices and cease to use the
+      utility.
+
+      Thank you for your interest in RAR and UnRAR.
+
+
+                                            Alexander L. Roshal
+
+----- end of UnRAR licence -----
+
+Fonts
+=====
+
+Text is drawn with the fonts that come with egui (Ubuntu-Light under the
+Ubuntu Font Licence 1.0, Hack under the MIT License, Noto Emoji and
+emoji-icon-font under the OFL 1.1) and, for icons and right-to-left text,
+with the fonts already installed in Windows (Segoe UI, Segoe Fluent Icons /
+Segoe MDL2 Assets); those are not shipped with ArchiveForge.
