@@ -259,7 +259,8 @@ pub fn assess(info: &ArchiveInfo, limits: &Limits, only: Option<&[usize]>) -> Ve
     if info.overlapping {
         out.push(Concern::Overlapping);
     }
-    let selected = |id: usize| only.map(|o| o.contains(&id)).unwrap_or(true);
+    let only: Option<std::collections::HashSet<usize>> = only.map(|o| o.iter().copied().collect());
+    let selected = |id: usize| only.as_ref().map(|o| o.contains(&id)).unwrap_or(true);
     let entries: Vec<_> = info.entries.iter().filter(|e| selected(e.id)).collect();
     let total: u64 = entries.iter().filter_map(|e| e.size).sum();
     let packed = info.archive_size.max(1);
@@ -283,7 +284,12 @@ pub fn assess(info: &ArchiveInfo, limits: &Limits, only: Option<&[usize]>) -> Ve
     }
     let bad: Vec<_> = entries
         .iter()
-        .filter(|e| check_path(&e.path).is_err())
+        .filter(|e| match check_path(&e.path) {
+            Ok(_) => false,
+            // "./": the destination itself, harmless.
+            Err(Blocked::Empty) => e.kind != EntryKind::Dir,
+            Err(_) => true,
+        })
         .collect();
     if let Some(first) = bad.first() {
         out.push(Concern::UnsafePaths {

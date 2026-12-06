@@ -22,7 +22,7 @@ Browse a zip, 7z, RAR, tar or ISO like a folder, preview files without unpacking
   <img alt="Safe extraction" src="https://img.shields.io/badge/zip--slip%20%26%20zip%20bombs-blocked-0D8376?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-0D8376?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-0D8376?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-66%20passing-0D8376?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-77%20passing-0D8376?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 

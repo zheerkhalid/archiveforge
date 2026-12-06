@@ -1,7 +1,7 @@
 ; ArchiveForge installer (Inno Setup 6). Per-user: no administrator rights needed.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 ; The folder that holds the release build (scripts\package.ps1 passes CARGO_TARGET_DIR\release).
 #ifndef BinDir

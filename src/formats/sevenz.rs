@@ -51,6 +51,12 @@ pub fn map_7z_err(e: sevenz_rust2::Error, had_password: bool) -> ArcError {
     }
 }
 
+/// The most memory one 7z decoder (dictionary, PPMd model) or the header
+/// may take, in KiB. 7-Zip's largest dictionary is 1.5 GB; without a cap a
+/// few bytes of header could ask for 4 GB of PPMd model, or a header that
+/// expands to many gigabytes.
+pub const MEM_LIMIT_KB: usize = 1600 * 1024;
+
 fn source(volumes: &[PathBuf], offset: u64) -> ArcResult<Joined> {
     Ok(Joined::with_offset(MultiFile::open(volumes)?, offset))
 }
@@ -90,7 +96,7 @@ impl SevenZReader {
             .map(Password::new)
             .unwrap_or_else(Password::empty);
         let mut src = source(&d.volumes, d.offset)?;
-        let archive = Archive::read(&mut src, &pw).map_err(|e| map_7z_err(e, had))?;
+        let archive = Archive::read_with_memory_limit(&mut src, &pw, MEM_LIMIT_KB).map_err(|e| map_7z_err(e, had))?;
 
         let mut info = ArchiveInfo {
             path: path.to_path_buf(),
@@ -102,7 +108,7 @@ impl SevenZReader {
             ..Default::default()
         };
         // The names were only readable with the password.
-        info.encrypted_names = had && Archive::read(&mut source(&d.volumes, d.offset)?, &Password::empty()).is_err();
+        info.encrypted_names = had && Archive::read_with_memory_limit(&mut source(&d.volumes, d.offset)?, &Password::empty(), MEM_LIMIT_KB).is_err();
 
         let pack = archive.pack_sizes().to_vec();
         let blocks = archive.blocks.len();
@@ -217,7 +223,7 @@ impl Reader for SevenZReader {
                 }
             }
         }
-        let mut reader = ArchiveReader::new(source(&self.volumes, self.offset)?, pw)
+        let mut reader = ArchiveReader::new_with_memory_limit(source(&self.volumes, self.offset)?, pw, MEM_LIMIT_KB)
             .map_err(|e| map_7z_err(e, had))?;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2) as u32;
         reader.set_thread_count(threads.clamp(1, 8));

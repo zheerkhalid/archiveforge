@@ -1695,3 +1695,444 @@ fn command_line_round_trip() {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Data safety regressions (1.0.1 review)
+// ---------------------------------------------------------------------------
+
+/// Every file under `root` (relative, `/`-separated), skipping `inside`.
+fn files_outside(root: &Path, inside: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, inside: &Path, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.starts_with(inside) {
+                continue;
+            }
+            out.push(p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"));
+            if p.is_dir() && !crate::safety::is_link(&p) {
+                walk(base, &p, inside, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, inside, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn overwrite_keeps_the_old_file_when_the_new_one_fails() {
+    let s = Scratch::new("overwrite-safe");
+    // A stored entry whose data no longer matches its checksum.
+    let marker = b"NEW-CONTENT-THAT-GETS-DAMAGED-0123456789";
+    let target = s.p("damaged.zip");
+    write_zip_file(&target, &[RawEntry::stored("doc.txt", marker), RawEntry::stored("ok.txt", b"fine")]);
+    let mut bytes = fs::read(&target).unwrap();
+    let at = bytes.windows(marker.len()).position(|w| w == marker).unwrap();
+    bytes[at + 5] ^= 0x55;
+    fs::write(&target, &bytes).unwrap();
+
+    let out = s.p("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("doc.txt"), b"the user's own precious file").unwrap();
+    let rep = extract_all(&target, &out, None).unwrap();
+    assert_eq!(rep.errors.len(), 1, "{rep:?}");
+    assert_eq!(
+        fs::read(out.join("doc.txt")).unwrap(),
+        b"the user's own precious file",
+        "a failed replacement must not destroy the existing file"
+    );
+    assert_eq!(fs::read(out.join("ok.txt")).unwrap(), b"fine");
+
+    // The same with a wrong password on a stream format (7z, aborts): the
+    // old file survives.
+    let src = s.p("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("doc.txt"), b"secret new").unwrap();
+    let sz = s.p("enc.7z");
+    make(&sz, &[src.join("doc.txt")], &CreateOptions { password: Some("right".into()), ..opts(Format::SevenZ) });
+    let r = extract_all(&sz, &out, Some("wrong"));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(fs::read(out.join("doc.txt")).unwrap(), b"the user's own precious file");
+
+    // Cancelling while replacing keeps the old file too.
+    let mut rd = formats::open(&s.p("enc.7z"), &OpenOptions { password: Some("right".into()), codepage: None }).unwrap();
+    let ctl = Control::new();
+    ctl.cancel();
+    let mut o = ExtractOptions::new(&out);
+    o.folder = FolderMode::Never;
+    o.collision = Collision::Overwrite;
+    o.password = Some("right".into());
+    assert!(extract::extract(rd.as_mut(), &o, &TestPrompt::new(), &ctl).is_err());
+    assert_eq!(fs::read(out.join("doc.txt")).unwrap(), b"the user's own precious file");
+
+    // A successful replacement works, also over a read-only file.
+    let mut perm = fs::metadata(out.join("doc.txt")).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(out.join("doc.txt"), perm).unwrap();
+    extract_all(&sz, &out, Some("right")).unwrap();
+    assert_eq!(fs::read(out.join("doc.txt")).unwrap(), b"secret new");
+    let left: Vec<String> = fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(!left.iter().any(|n| n.contains(".archiveforge-") || n.ends_with(".part")), "{left:?}");
+}
+
+#[test]
+fn replacing_a_link_in_the_destination_never_writes_through_it() {
+    let s = Scratch::new("overwrite-link");
+    let elsewhere = s.p("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("victim.txt"), b"untouched").unwrap();
+    let out = s.p("out");
+    fs::create_dir_all(&out).unwrap();
+    // A file symlink needs privileges; a junction does not.
+    let file_link = std::os::windows::fs::symlink_file(elsewhere.join("victim.txt"), out.join("a.txt")).is_ok();
+    let junction = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(out.join("b.txt"))
+        .arg(&elsewhere)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let target = s.p("l.zip");
+    write_zip_file(&target, &[RawEntry::stored("a.txt", b"new a"), RawEntry::stored("b.txt", b"new b")]);
+    let rep = extract_all(&target, &out, None).unwrap();
+    assert_eq!(fs::read(elsewhere.join("victim.txt")).unwrap(), b"untouched");
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1, "nothing written into the link's target");
+    if file_link {
+        assert!(!out.join("a.txt").is_symlink());
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"new a");
+    }
+    if junction {
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"new b", "{rep:?}");
+    }
+}
+
+#[test]
+fn windows_escape_shapes_stay_inside() {
+    let s = Scratch::new("escape-shapes");
+    let deep = format!("{}/deep.txt", vec!["d123456789"; 40].join("/"));
+    let names: Vec<String> = [
+        "..\\..\\evil1.txt",
+        "a/..\\..\\..\\evil2.txt",
+        "a\\../..\\evil3.txt",
+        "..  ./evil4.txt",
+        ". ./evil5.txt",
+        " ../evil6.txt",
+        "..\u{0}/evil7.txt",
+        "\\\\?\\C:\\evil8.txt",
+        "\\\\.\\C:\\evil9.txt",
+        "//?/D:/evil10.txt",
+        "C:evil11.txt",
+        "D:\\evil12.txt",
+        "/evil13.txt",
+        "\\evil14.txt",
+        "\u{FF0E}\u{FF0E}/fullwidth-dots.txt",
+        "CON",
+        "con.txt",
+        "NUL.tar.gz",
+        "COM1.log",
+        "lpt9",
+        "AUX .txt",
+        "CONIN$",
+        "file.txt:hidden-stream",
+        "data::$DATA",
+        "PROGRA~1/short-name.txt",
+        "trailing. . ",
+        "Case.txt",
+        "case.TXT",
+        "same",
+        "same/inner.txt",
+    ]
+    .iter()
+    .map(|n| n.to_string())
+    .chain([deep.clone()])
+    .collect();
+    let mut entries: Vec<RawEntry> = names.iter().map(|n| RawEntry::raw_name(n.as_bytes().to_vec(), n.as_bytes())).collect();
+    // A folder entry then a file entry with the same name.
+    entries.push(RawEntry::stored("dirfirst/", b""));
+    entries.push(RawEntry::stored("dirfirst", b"file after folder"));
+    let target = s.p("shapes.zip");
+    write_zip_file(&target, &entries);
+    let out = s.p("dest").join("out");
+    let rep = extract_all(&target, &out, None);
+    assert_no_escape(&s.0, &out);
+    let outside = files_outside(&s.0, &out);
+    assert_eq!(outside, ["dest", "shapes.zip"], "only the archive and the destination exist");
+    if let Ok(rep) = &rep {
+        assert!(rep.blocked.len() >= 13, "{:?}", rep.blocked);
+    }
+    // The tree holds no device names, streams or names Windows would alter.
+    let tree = read_tree(&out);
+    for k in tree.keys() {
+        for c in k.split('/') {
+            let up = c.to_ascii_uppercase();
+            let base = up.split('.').next().unwrap().trim_end();
+            assert!(!["CON", "NUL", "AUX", "PRN", "COM1", "LPT9", "CONIN$"].contains(&base), "{k}");
+            assert!(!c.contains(':') && !c.ends_with('.') && !c.ends_with(' '), "{k}");
+        }
+    }
+    assert!(tree.keys().any(|k| k.ends_with("deep.txt")), "long paths extract");
+    assert!(tree.contains_key("\u{FF0E}\u{FF0E}/fullwidth-dots.txt"));
+
+    // The same names in a tar (with links and hard links among them).
+    let mut t: Vec<(&str, u8, &str, &[u8])> = names
+        .iter()
+        .filter(|n| n.len() < 100 && !n.contains('\u{0}'))
+        .map(|n| (n.as_str(), b'0', "", n.as_bytes()))
+        .collect();
+    t.push(("hl-abs", b'1', "C:/Windows/win.ini", b""));
+    t.push(("hl-up", b'1', "../../../evil-hard", b""));
+    t.push(("sl", b'2', "\\\\?\\C:\\", b""));
+    t.push(("sl/evil-through.txt", b'0', "", b"x"));
+    let tar = raw_tar(&t);
+    fs::write(s.p("shapes.tar"), &tar).unwrap();
+    let out2 = s.p("dest").join("out2");
+    let _ = extract_all(&s.p("shapes.tar"), &out2, None);
+    assert_no_escape(&s.0, &s.p("dest"));
+    assert_eq!(files_outside(&s.0, &s.p("dest")), ["shapes.tar", "shapes.zip"]);
+    assert!(!out2.join("sl").is_symlink());
+}
+
+#[test]
+fn sevenz_link_entries_are_not_created() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+    let s = Scratch::new("7zlink");
+    let target = s.p("l.7z");
+    {
+        let mut w = ArchiveWriter::create(&target).unwrap();
+        let mut link = ArchiveEntry::new_file("link");
+        link.has_windows_attributes = true;
+        link.windows_attributes = 0x8000 | (0o120777 << 16) | 0x20;
+        w.push_archive_entry(link, Some(std::io::Cursor::new(b"../../../Windows".to_vec()))).unwrap();
+        let mut rp = ArchiveEntry::new_file("reparse");
+        rp.has_windows_attributes = true;
+        rp.windows_attributes = 0x400;
+        w.push_archive_entry(rp, Some(std::io::Cursor::new(b"C:\\Windows".to_vec()))).unwrap();
+        w.push_archive_entry(ArchiveEntry::new_file("ok.txt"), Some(std::io::Cursor::new(b"ok".to_vec()))).unwrap();
+        w.finish().unwrap();
+    }
+    let out = s.p("out");
+    let rep = extract_all(&target, &out, None).unwrap();
+    assert_eq!(rep.links.len(), 2, "{rep:?}");
+    assert!(!out.join("link").exists() && !out.join("reparse").exists());
+    assert_eq!(fs::read(out.join("ok.txt")).unwrap(), b"ok");
+}
+
+#[test]
+fn delete_after_only_when_everything_was_extracted() {
+    let s = Scratch::new("delete-after");
+    let target = s.p("a.zip");
+    write_zip_file(&target, &[RawEntry::stored("a.txt", b"a"), RawEntry::stored("b.txt", b"b")]);
+    let out = s.p("out");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("a.txt"), b"kept").unwrap();
+    let mut r = formats::open(&target, &OpenOptions::default()).unwrap();
+    let mut o = ExtractOptions::new(&out);
+    o.folder = FolderMode::Never;
+    o.collision = Collision::Skip;
+    let rep = extract::extract(r.as_mut(), &o, &TestPrompt::new(), &Control::new()).unwrap();
+    assert_eq!(rep.skipped_existing, 1);
+    assert!(!extract::complete(&rep, &o), "a skipped item keeps the archive");
+    o.collision = Collision::Overwrite;
+    let rep = extract::extract(r.as_mut(), &o, &TestPrompt::new(), &Control::new()).unwrap();
+    assert!(extract::complete(&rep, &o));
+    o.base = Some("sub".into());
+    assert!(!extract::complete(&rep, &o), "part of the archive keeps it");
+    o.base = None;
+    o.only = Some(vec![0]);
+    assert!(!extract::complete(&rep, &o));
+
+    // Through the job: the archive is not recycled when an item was skipped.
+    let job = crate::jobs::JobKind::Extract {
+        archive: target.clone(),
+        opts: ExtractOptions { collision: Collision::Skip, ..ExtractOptions { folder: FolderMode::Never, ..ExtractOptions::new(&out) } },
+        delete_after: true,
+        open_after: false,
+    };
+    crate::jobs::run(&job, &TestPrompt::new(), &Control::new(), &crate::jobs::PasswordPolicy::default()).unwrap();
+    assert!(target.exists(), "the archive must stay when not everything was extracted");
+}
+
+#[test]
+fn rewriting_never_drops_links_or_renamed_items() {
+    let s = Scratch::new("update-lossless");
+    let p = TestPrompt::new();
+    let src = s.p("new.txt");
+    fs::write(&src, b"n").unwrap();
+    let (items, _) = create::plan(&[src], &opts(Format::Tar)).unwrap();
+    for (name, tar) in [
+        ("links.tar", raw_tar(&[("a.txt", b'0', "", b"a"), ("ln", b'2', "a.txt", b"")])),
+        ("colon.tar", raw_tar(&[("a:b.txt", b'0', "", b"a")])),
+        ("case.tar", raw_tar(&[("A.txt", b'0', "", b"1"), ("a.txt", b'0', "", b"2")])),
+        ("unsafe.tar", raw_tar(&[("../up.txt", b'0', "", b"1"), ("ok.txt", b'0', "", b"2")])),
+    ] {
+        let target = s.p(name);
+        fs::write(&target, &tar).unwrap();
+        let r = crate::update::rewrite(&target, &items, None, &[], &opts(Format::Tar), None, &p, &Control::new());
+        assert!(r.is_err(), "{name}: {r:?}");
+        assert_eq!(fs::read(&target).unwrap(), tar, "{name} left unchanged");
+    }
+    // "./" prefixes (tar czf x.tgz ./dir) are fine.
+    let target = s.p("dot.tar");
+    fs::write(&target, raw_tar(&[("./", b'5', "", b""), ("./d/a.txt", b'0', "", b"a")])).unwrap();
+    crate::update::rewrite(&target, &items, None, &[], &opts(Format::Tar), None, &p, &Control::new()).unwrap();
+    let got = files_only(&read_tree(&{
+        let out = s.p("dot-out");
+        extract_all(&target, &out, None).unwrap();
+        out
+    }));
+    assert_eq!(got.keys().collect::<Vec<_>>(), ["d/a.txt", "new.txt"]);
+}
+
+#[test]
+fn convert_reports_items_it_could_not_carry_over() {
+    let s = Scratch::new("convert-lossy");
+    let marker = b"DATA-THAT-WILL-BE-DAMAGED-IN-THE-SOURCE";
+    let src = s.p("src.zip");
+    write_zip_file(&src, &[RawEntry::stored("bad.txt", marker), RawEntry::stored("good.txt", b"good")]);
+    let mut bytes = fs::read(&src).unwrap();
+    let at = bytes.windows(marker.len()).position(|w| w == marker).unwrap();
+    bytes[at] ^= 1;
+    fs::write(&src, &bytes).unwrap();
+    let made = crate::convert::convert(&src, &s.p("dst.7z"), &opts(Format::SevenZ), None, &TestPrompt::new(), &Control::new()).unwrap();
+    assert!(made.skipped.iter().any(|m| m.starts_with("bad.txt")), "{:?}", made.skipped);
+    // So the job keeps the original.
+    let job = crate::jobs::JobKind::Convert {
+        src: src.clone(),
+        target: s.p("dst2.7z"),
+        opts: opts(Format::SevenZ),
+        password: None,
+        delete_after: true,
+    };
+    crate::jobs::run(&job, &TestPrompt::new(), &Control::new(), &crate::jobs::PasswordPolicy::default()).unwrap();
+    assert!(src.exists());
+}
+
+#[test]
+fn cp1256_names_win_over_cp437() {
+    // Short Arabic / Kurdish names written by old Windows tools.
+    for set in [
+        &["ملف.txt"][..],
+        &["كتاب"],
+        &["صورة.jpg"],
+        &["چاپ.doc"],
+        &["گچ پژ"],
+        &["تقرير 2024.xlsx", "ك.txt"],
+    ] {
+        let enc: Vec<Vec<u8>> = set.iter().filter_map(|n| crate::codepage::encode(n, 1256)).collect();
+        if enc.is_empty() {
+            continue;
+        }
+        let cp = crate::codepage::detect(enc.iter().map(|v| v.as_slice()));
+        assert_eq!(cp, 1256, "{set:?}");
+    }
+    // A zip without the UTF-8 flag, as Windows' "Send to compressed folder"
+    // made them on Arabic systems.
+    let s = Scratch::new("cp1256");
+    let name = "ملفات/تقرير.txt";
+    let target = s.p("old.zip");
+    write_zip_file(&target, &[RawEntry::raw_name(crate::codepage::encode(name, 1256).unwrap(), b"x")]);
+    let r = formats::open(&target, &OpenOptions::default()).unwrap();
+    assert_eq!(r.info().entries[0].path, name);
+    assert_eq!(r.info().codepage, Some(1256));
+    // UTF-8 names without the flag are still UTF-8.
+    let target = s.p("utf8.zip");
+    write_zip_file(&target, &[RawEntry::raw_name("وێنەی هەولێر.txt".as_bytes().to_vec(), b"x")]);
+    let r = formats::open(&target, &OpenOptions::default()).unwrap();
+    assert_eq!(r.info().entries[0].path, "وێنەی هەولێر.txt");
+}
+
+#[test]
+fn hostile_names_fuzz_never_escape() {
+    let s = Scratch::new("name-fuzz");
+    let tokens = [
+        "..", ".", " ", "\\", "/", ":", "CON", "nul", "COM1", "~1", "PROGRA~1", "\u{FF0E}", "\u{2024}", "a", "b.txt",
+        "\u{202E}", "C:", "\\\\?\\", "$DATA", "*", "?", "\u{0}", "\t", "．", "\u{200D}", "..\\", "../", "...",
+    ];
+    let mut seed = 0xA5A5_1234_DEAD_BEEFu64;
+    for round in 0..40 {
+        let mut entries = Vec::new();
+        let mut tar_names: Vec<String> = Vec::new();
+        for i in 0..25 {
+            let n = 1 + (rng(&mut seed) % 7) as usize;
+            let mut name = String::new();
+            for _ in 0..n {
+                name.push_str(tokens[(rng(&mut seed) as usize) % tokens.len()]);
+            }
+            name.push_str(&format!("evil{i}"));
+            if name.len() < 99 && !name.contains('\u{0}') {
+                tar_names.push(name.clone());
+            }
+            entries.push(RawEntry::raw_name(name.into_bytes(), b"x"));
+        }
+        let z = s.p(&format!("f{round}.zip"));
+        write_zip_file(&z, &entries);
+        let out = s.p("dest").join(format!("z{round}"));
+        let _ = extract_all(&z, &out, None);
+        let t = s.p(&format!("f{round}.tar"));
+        let tar_entries: Vec<(&str, u8, &str, &[u8])> = tar_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), if i % 5 == 4 { b'1' } else { b'0' }, if i % 5 == 4 { tar_names[0].as_str() } else { "" }, &b"x"[..]))
+            .collect();
+        fs::write(&t, raw_tar(&tar_entries)).unwrap();
+        let out2 = s.p("dest").join(format!("t{round}"));
+        let _ = extract_all(&t, &out2, None);
+        let outside: Vec<String> = files_outside(&s.0, &s.p("dest"))
+            .into_iter()
+            .filter(|n| !n.starts_with('f') && n != "dest")
+            .collect();
+        assert!(outside.is_empty(), "round {round}: {outside:?}");
+        let in_dest: Vec<String> = files_outside(&s.p("dest"), &s.p("dest").join("__none__"))
+            .into_iter()
+            .filter(|n| !n.starts_with('z') && !n.starts_with('t'))
+            .collect();
+        assert!(in_dest.is_empty(), "round {round}: {in_dest:?}");
+    }
+}
+
+#[test]
+fn temp_files_of_a_crashed_run_are_removed_at_the_next_start() {
+    let s = Scratch::new("stale-temp");
+    // A process that has ended: its id is free (or reused, which keeps the folder).
+    let mut child = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let orphan = s.p(&format!("open-{dead}-0-1796500000"));
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("decrypted secret.txt"), b"plain text from a protected archive").unwrap();
+    let mine = s.p(&format!("preview-{}-0-1796500000", std::process::id()));
+    fs::create_dir_all(&mine).unwrap();
+    assert!(!crate::sys::process_alive(dead) || dead == 0);
+    assert!(crate::sys::process_alive(std::process::id()));
+    crate::sys::clean_stale_temp_in(&s.0);
+    assert!(!orphan.exists(), "a dead run's files are removed");
+    assert!(mine.exists(), "this run's files stay");
+}
+
+/// Cancel latency on a large archive: `ARCHIVEFORGE_BENCH=<archive> cargo
+/// test --release -- --ignored cancel_latency --nocapture`.
+#[test]
+#[ignore]
+fn cancel_latency() {
+    let Some(path) = std::env::var_os("ARCHIVEFORGE_BENCH").map(PathBuf::from) else { return };
+    let s = Scratch::new("cancel-bench");
+    let mut r = formats::open(&path, &OpenOptions::default()).unwrap();
+    let ctl = Control::new();
+    let c2 = ctl.clone();
+    let when = std::sync::Arc::new(Mutex::new(None));
+    let w2 = when.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        *w2.lock().unwrap() = Some(std::time::Instant::now());
+        c2.cancel();
+    });
+    let mut o = ExtractOptions::new(s.p("out"));
+    o.collision = Collision::Overwrite;
+    let res = extract::extract(r.as_mut(), &o, &TestPrompt::new(), &ctl);
+    let latency = when.lock().unwrap().map(|w| w.elapsed());
+    t.join().unwrap();
+    eprintln!("result {:?}, done {} MB, cancel latency {latency:?}", res.map(|_| ()), ctl.done() >> 20);
+    let left = read_tree(&s.p("out"));
+    assert!(left.values().all(|v| v.is_none()), "no files left: {:?}", left.keys().collect::<Vec<_>>());
+}

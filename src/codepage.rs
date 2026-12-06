@@ -192,9 +192,12 @@ fn plausibility(text: &str) -> i64 {
     for word in text.split(|c: char| !c.is_alphanumeric() && c != '\u{200c}') {
         let mut scripts: Vec<Script> = Vec::new();
         let mut non_ascii = 0i64;
+        let mut ascii_letters = 0i64;
         for c in word.chars() {
             if !c.is_ascii() {
                 non_ascii += 1;
+            } else if c.is_ascii_alphabetic() {
+                ascii_letters += 1;
             }
             if let Some(s) = script(c) {
                 if !scripts.contains(&s) {
@@ -210,8 +213,14 @@ fn plausibility(text: &str) -> i64 {
             && !(scripts
                 .iter()
                 .all(|s| matches!(s, Script::Cjk | Script::Kana | Script::Latin)));
+        // Latin words carry their accents among plain letters ("Résumé");
+        // a word made only of accented letters ("Éì üÄ") is what Arabic
+        // and Persian letters (CP1256 0x80-0x9F) look like in CP437.
+        let only_accents = scripts == [Script::Latin] && ascii_letters == 0 && non_ascii >= 2;
         if mixed {
             score -= 3 * non_ascii;
+        } else if only_accents {
+            score -= non_ascii;
         } else {
             score += 2 * non_ascii;
         }

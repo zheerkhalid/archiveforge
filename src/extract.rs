@@ -183,6 +183,19 @@ impl Report {
     }
 }
 
+/// Whether an extraction put every item of the whole archive on disk, so
+/// the archive may be thrown away ("delete after extracting"). Items that
+/// were skipped because a file of that name was kept, failed, blocked or
+/// skipped links all keep the archive.
+pub fn complete(rep: &Report, opts: &ExtractOptions) -> bool {
+    opts.only.is_none()
+        && opts.base.as_deref().map(str::is_empty).unwrap_or(true)
+        && rep.errors.is_empty()
+        && rep.blocked.is_empty()
+        && rep.links.is_empty()
+        && rep.skipped_existing == 0
+}
+
 /// The archive's name without its extensions (`photos.tar.gz` -> `photos`,
 /// `backup.7z.001` -> `backup`, `set.part1.rar` -> `set`).
 pub fn archive_stem(path: &Path) -> String {
@@ -229,9 +242,10 @@ fn relative<'a>(path: &'a str, base: Option<&str>) -> Option<&'a str> {
 
 /// The entries an extraction covers.
 pub fn selected(entries: &[Entry], opts: &ExtractOptions) -> Vec<usize> {
+    let only: Option<std::collections::HashSet<usize>> = opts.only.as_ref().map(|o| o.iter().copied().collect());
     entries
         .iter()
-        .filter(|e| match &opts.only {
+        .filter(|e| match &only {
             Some(ids) => ids.contains(&e.id),
             None => true,
         })
@@ -242,6 +256,7 @@ pub fn selected(entries: &[Entry], opts: &ExtractOptions) -> Vec<usize> {
 
 /// Whether "extract here" should make a folder: more than one item at the top.
 pub fn needs_folder(entries: &[Entry], ids: &[usize], base: Option<&str>) -> bool {
+    let ids: std::collections::HashSet<usize> = ids.iter().copied().collect();
     let mut tops: Vec<&str> = Vec::new();
     for e in entries.iter().filter(|e| ids.contains(&e.id)) {
         if let Some(rel) = relative(&e.path, base) {
@@ -337,29 +352,74 @@ fn set_dir_times(path: &Path, e: &Entry) {
     }
 }
 
-/// Removes a file even when it is read-only. Links are removed, not followed.
-fn remove_existing(path: &Path) -> io::Result<()> {
+/// Refuses to replace a folder (a file cannot take its place).
+fn check_replaceable(path: &Path) -> io::Result<()> {
     if let Ok(m) = fs::symlink_metadata(path) {
-        let link = safety::is_link(path);
-        if m.is_dir() && !link {
+        if m.is_dir() && !safety::is_link(path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("a folder named \"{}\" is in the way", path.display()),
             ));
         }
-        let mut p = m.permissions();
-        if p.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            p.set_readonly(false);
-            let _ = fs::set_permissions(path, p);
-        }
-        if m.is_dir() {
-            fs::remove_dir(path)?;
-        } else {
-            fs::remove_file(path)?;
-        }
     }
     Ok(())
+}
+
+/// Puts the finished `tmp` in place of an existing `target` (a file, or a
+/// link, which is replaced and never followed). The old file is only gone
+/// once the new one has its name; if the move fails, it is left as it was.
+fn replace_with(tmp: &Path, target: &Path) -> io::Result<()> {
+    check_replaceable(target)?;
+    let Ok(m) = fs::symlink_metadata(target) else {
+        return fs::rename(tmp, target);
+    };
+    let link = safety::is_link(target);
+    let mut perms = m.permissions();
+    let was_readonly = perms.readonly() && !link;
+    if was_readonly {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(target, perms.clone());
+    }
+    if link && m.is_dir() {
+        // A directory link: rename cannot replace it. Move it aside first.
+        let aside = crate::util::unique_path(&target.with_extension("afold"), |p| {
+            fs::symlink_metadata(p).is_ok()
+        });
+        fs::rename(target, &aside)?;
+        if let Err(e) = fs::rename(tmp, target) {
+            let _ = fs::rename(&aside, target);
+            return Err(e);
+        }
+        let _ = fs::remove_dir(&aside);
+        return Ok(());
+    }
+    match fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if was_readonly {
+                perms.set_readonly(true);
+                let _ = fs::set_permissions(target, perms);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// An item that has no place to go (a file where its folder should be, a
+/// link in the way): it is reported and the others go on.
+fn place_failed(report: &mut Report, e: &Entry, err: io::Error) -> ArcResult<Flow> {
+    match ArcError::from(err) {
+        ArcError::Cancelled => Err(ArcError::Cancelled),
+        ArcError::Unsafe(why) => {
+            report.blocked.push((e.path.clone(), why));
+            Ok(Flow::Continue)
+        }
+        other => {
+            report.errors.push((e.path.clone(), other.to_string()));
+            Ok(Flow::Continue)
+        }
+    }
 }
 
 /// Copies with progress, cancel and a size cap.
@@ -404,10 +464,11 @@ pub fn settle_password(
     scratch: &Path,
 ) -> ArcResult<Option<String>> {
     let info = reader.info();
+    let set: std::collections::HashSet<usize> = ids.iter().copied().collect();
     let first = info
         .entries
         .iter()
-        .find(|e| ids.contains(&e.id) && e.encrypted && e.kind == EntryKind::File)
+        .find(|e| set.contains(&e.id) && e.encrypted && e.kind == EntryKind::File)
         .map(|e| (e.id, e.size.unwrap_or(0)));
     let Some((probe, size)) = first else {
         return Ok(given);
@@ -430,7 +491,9 @@ pub fn settle_password(
             },
         };
         // Decode the first encrypted item (fully when small, so its checksum is checked).
-        let max = if size <= 16 * 1024 * 1024 { u64::MAX } else { 1024 * 1024 };
+        // Never more than the declared size (+1, so the end and its checksum
+        // are reached): a lying header cannot make this fill memory.
+        let max = if size <= 16 * 1024 * 1024 { size + 1 } else { 1024 * 1024 };
         match crate::formats::read_entry(reader, probe, Some(&candidate), scratch, max) {
             Ok(_) => return Ok(Some(candidate)),
             Err(ArcError::WrongPassword) | Err(ArcError::NeedPassword) | Err(ArcError::Corrupt(_)) => {
@@ -490,10 +553,11 @@ pub fn extract(
     };
     report.dest = root.clone();
 
+    let set: std::collections::HashSet<usize> = ids.iter().copied().collect();
     let total: u64 = info
         .entries
         .iter()
-        .filter(|e| ids.contains(&e.id))
+        .filter(|e| set.contains(&e.id))
         .filter_map(|e| e.size)
         .sum();
     if let Some(free) = free_space(&root) {
@@ -566,6 +630,8 @@ fn run_extract(
                 .to_string();
             let parts = match safety::check_path(&rel) {
                 Ok(p) => p,
+                // "./" (tar czf x.tgz ./dir): the destination itself.
+                Err(safety::Blocked::Empty) if e.kind == EntryKind::Dir => return Ok(Flow::Continue),
                 Err(why) => {
                     report.blocked.push((e.path.clone(), why.text().to_string()));
                     return Ok(Flow::Continue);
@@ -578,15 +644,22 @@ fn run_extract(
                     return Ok(Flow::Continue);
                 }
                 EntryKind::Dir => {
-                    let p = safety::make_dirs(root, &parts)?;
+                    let p = match safety::make_dirs(root, &parts) {
+                        Ok(p) => p,
+                        Err(err) => return place_failed(report, e, err),
+                    };
                     dirs.push((p, e.clone()));
                     report.dirs += 1;
                     return Ok(Flow::Continue);
                 }
                 _ => {}
             }
-            let parent = safety::make_dirs(root, &parts[..parts.len() - 1])?;
+            let parent = match safety::make_dirs(root, &parts[..parts.len() - 1]) {
+                Ok(p) => p,
+                Err(err) => return place_failed(report, e, err),
+            };
             let mut target = parent.join(&parts[parts.len() - 1]);
+            let mut replace = false;
 
             if fs::symlink_metadata(&target).is_ok() {
                 let choice = match policy {
@@ -630,7 +703,15 @@ fn run_extract(
                             crate::util::unique_path(&target, |p| fs::symlink_metadata(p).is_ok());
                         report.renamed += 1;
                     }
-                    Choice::Overwrite => remove_existing(&target)?,
+                    // The old file stays until the new one is complete
+                    // (replaced below): a failure, a wrong password or a
+                    // cancel must never cost the user the file they had.
+                    Choice::Overwrite => {
+                        if let Err(err) = check_replaceable(&target) {
+                            return place_failed(report, e, err);
+                        }
+                        replace = true;
+                    }
                 }
             }
 
@@ -705,7 +786,15 @@ fn run_extract(
                             }
                         }
                     }
-                    fs::rename(&tmp, &target)?;
+                    let moved = if replace {
+                        replace_with(&tmp, &target)
+                    } else {
+                        fs::rename(&tmp, &target)
+                    };
+                    if let Err(err) = moved {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(err.into());
+                    }
                     if e.attributes != 0 {
                         set_attributes(&target, e.attributes);
                     }

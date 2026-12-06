@@ -494,7 +494,7 @@ pub fn run(kind: &JobKind, prompt: &dyn Prompt, ctl: &Control, pol: &PasswordPol
             remember(pol, &rep.password, archive);
             let volumes = reader.0.info().volumes.clone();
             drop(reader);
-            if *delete_after && rep.errors.is_empty() && rep.blocked.is_empty() && rep.links.is_empty() {
+            if *delete_after && extract::complete(&rep, &o) {
                 let _ = crate::sys::recycle(&volumes);
             }
             if *open_after {
@@ -539,7 +539,8 @@ pub fn run(kind: &JobKind, prompt: &dyn Prompt, ctl: &Control, pol: &PasswordPol
                 None => open_with_password(src, None, prompt)?.1,
             };
             let made = crate::convert::convert(src, target, opts, pw, prompt, ctl)?;
-            if *delete_after {
+            // Only when every item made it into the new archive.
+            if *delete_after && made.skipped.is_empty() {
                 let (vols, _) = crate::multivol::volumes_for(src);
                 let _ = crate::sys::recycle(&vols);
             }

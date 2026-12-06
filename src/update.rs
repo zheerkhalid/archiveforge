@@ -92,8 +92,39 @@ pub fn rewrite(
             .filter(|e| !items.iter().any(|i| same_name(&i.name, &e.path)))
             .map(|e| e.id)
             .collect();
+        // A name Windows cannot hold as it is ("a:b", "CON", "x.") would come
+        // back under another name.
+        let kept: std::collections::HashSet<usize> = keep.iter().copied().collect();
+        if let Some(e) = reader.info().entries.iter().find(|e| {
+            let stored: Vec<&str> = e.path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+            kept.contains(&e.id)
+                && crate::safety::check_path(&e.path)
+                    .map(|parts| parts != stored)
+                    .unwrap_or(false)
+        }) {
+            return Err(ArcError::Unsupported(format!(
+                "\"{}\" cannot be stored on Windows under its own name, so rewriting the archive would rename it; it was left unchanged. Extract it and create a new archive instead.",
+                e.path
+            )));
+        }
         xo.only = Some(keep);
         let rep = extract::extract(reader.as_mut(), &xo, prompt, &Control::new())?;
+        // Packing again would silently drop (or rename) whatever could not
+        // be unpacked as it was: links, unsafe names, damaged items, names
+        // that clash on Windows. Leave such an archive untouched.
+        let lost: Vec<String> = rep
+            .links
+            .iter()
+            .chain(rep.blocked.iter().map(|(p, _)| p))
+            .chain(rep.errors.iter().map(|(p, _)| p))
+            .cloned()
+            .collect();
+        if !lost.is_empty() || rep.renamed > 0 {
+            let example = lost.first().cloned().unwrap_or_else(|| "two items whose names differ only in case".into());
+            return Err(ArcError::Unsupported(format!(
+                "This archive holds items that cannot be kept when it is rewritten (for example \"{example}\"); it was left unchanged. Extract it and create a new archive instead."
+            )));
+        }
         let used_password = rep.password.or(password.clone());
         // Everything now in `work`, by its archive name.
         let mut all = Vec::new();

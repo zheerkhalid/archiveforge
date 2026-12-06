@@ -235,19 +235,29 @@ fn cmd_extract(args: &Args, plain: &[String]) -> Result<i32, String> {
     Ok(if rep.errors.is_empty() && rep.blocked.is_empty() { 0 } else { 2 })
 }
 
+/// The format a new archive's name asks for: `x.tar.gz`, but also the short
+/// forms `x.tgz`, `x.tbz2`, `x.txz`, `x.tzst`; zip when nothing matches.
+pub fn format_from_name(target: &Path) -> Format {
+    let name = crate::util::file_name(target).to_ascii_lowercase();
+    if let Some(f) = Format::CREATE
+        .iter()
+        .copied()
+        .filter(|f| name.ends_with(&format!(".{}", f.extension())))
+        .max_by_key(|f| f.extension().len())
+    {
+        return f;
+    }
+    name.rsplit_once('.')
+        .and_then(|(_, ext)| Format::parse(ext))
+        .filter(|f| f.can_create())
+        .unwrap_or(Format::Zip)
+}
+
 fn create_options(args: &Args, target: &Path) -> Result<CreateOptions, String> {
     let mut o = CreateOptions::default();
     o.format = match args.value("-f") {
         Some(f) => Format::parse(&f).ok_or(format!("Unknown format \"{f}\"."))?,
-        None => {
-            let name = crate::util::file_name(target).to_ascii_lowercase();
-            Format::CREATE
-                .iter()
-                .copied()
-                .filter(|f| name.ends_with(&format!(".{}", f.extension())))
-                .max_by_key(|f| f.extension().len())
-                .unwrap_or(Format::Zip)
-        }
+        None => format_from_name(target),
     };
     if !o.format.can_create() {
         return Err(format!("ArchiveForge cannot create {} archives.", o.format));
@@ -473,4 +483,28 @@ fn cmd_repair(args: &Args, plain: &[String]) -> Result<i32, String> {
 /// For `a`: the default archive name if only inputs were given.
 pub fn default_target(inputs: &[PathBuf], format: Format) -> PathBuf {
     create::suggest_name(inputs, format)
+}
+
+#[cfg(test)]
+mod format_name_tests {
+    use super::*;
+
+    #[test]
+    fn short_tar_names_pick_their_format() {
+        for (name, f) in [
+            ("a.zip", Format::Zip),
+            ("a.7z", Format::SevenZ),
+            ("a.tar.gz", Format::TarGz),
+            ("a.tgz", Format::TarGz),
+            ("a.TBZ2", Format::TarBz2),
+            ("a.tbz", Format::TarBz2),
+            ("a.txz", Format::TarXz),
+            ("a.tzst", Format::TarZst),
+            ("a.gz", Format::Gz),
+            ("a.dat", Format::Zip),
+            ("noext", Format::Zip),
+        ] {
+            assert_eq!(format_from_name(Path::new(name)), f, "{name}");
+        }
+    }
 }

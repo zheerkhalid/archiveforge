@@ -3,6 +3,26 @@
 What changed in each version of ArchiveForge, in plain words.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-06
+
+### Security
+
+- **"Replace" no longer deletes your file before the new one is ready.** The existing file was removed first and the archived one written afterwards, so a damaged item, a wrong password or a cancel lost the file you had. The new file is now written in full, checked, and only then put in place of the old one (read-only files and links in the way are handled; a link is replaced, never followed).
+- **7z memory is capped.** A few bytes of 7z header could ask for a 4 GB PPMd model or a header that expands to many gigabytes. Decoders and headers are now held to 1.6 GB (7-Zip's largest dictionary still opens).
+- **The password check reads no more than the item's declared size**, so a lying header cannot fill memory while a password is tried.
+- **Decrypted files opened from a protected archive are removed at the next start after a crash**, not only after a day (folders of a copy that is still running are left alone).
+
+### Fixed
+
+- "Move the archive to the Recycle Bin after a clean extraction" also threw the archive away when items were skipped because a file of that name was kept; it now keeps the archive unless every item was extracted.
+- Converting with "move the original to the Recycle Bin" recycled the original even when some items were damaged and missing from the new archive; those are now reported and the original is kept.
+- Adding to or removing from a 7z or tar archive silently dropped links, unsafe paths and damaged items, and renamed items whose names Windows cannot hold (`a:b.txt`, `CON`, names differing only in case). Such archives are now left unchanged with an explanation.
+- A tar's `./` folder entry was reported as "blocked for safety".
+- A file whose folder could not be created (a file of the same name in the way) stopped the whole extraction; it is now reported and the rest is extracted.
+- Kurdish and Persian names in old Arabic Windows zips (letters such as گ چ پ ژ) were shown as Latin accents (CP437) instead of CP1256.
+- `ArchiveForge a backup.tgz ...` (and `.tbz2`, `.txz`, `.tzst`) wrote a zip under that name; the short names now pick the right format.
+- Extracting a selection from archives with hundreds of thousands of items no longer slows down quadratically.
+
 ## [1.0.0] - 2026-12-06
 
 First release.

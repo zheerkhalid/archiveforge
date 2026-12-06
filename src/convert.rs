@@ -96,7 +96,10 @@ pub fn convert(
             let _ = mirror.join();
             r?
         };
+        // Everything that did not make it into the new archive.
         made.skipped = rep.blocked.iter().map(|(p, why)| format!("{p}: {why}")).collect();
+        made.skipped.extend(rep.errors.iter().map(|(p, why)| format!("{p}: {why}")));
+        made.skipped.extend(rep.links.iter().map(|p| format!("{p}: links are not carried over")));
         Ok(made)
     })();
     let _ = fs::remove_dir_all(&work);

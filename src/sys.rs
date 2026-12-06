@@ -146,13 +146,23 @@ pub fn work_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Removes temporary folders left by earlier runs that ended abruptly
-/// (older than a day, so a second running copy is not disturbed).
+/// Removes temporary folders left by earlier runs that ended abruptly: those
+/// of a copy of the program that is no longer running (they can hold
+/// decrypted files that were opened from a protected archive), and anything
+/// older than a day. Folders of another copy that is still running are left.
 pub fn clean_stale_temp() {
-    let Ok(rd) = std::fs::read_dir(temp_root()) else {
+    clean_stale_temp_in(&temp_root());
+}
+
+pub fn clean_stale_temp_in(root: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
+    let me = std::process::id();
     for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let owner = name.split('-').nth(1).and_then(|p| p.parse::<u32>().ok());
+        let orphan = matches!(owner, Some(pid) if pid != me && !process_alive(pid));
         let old = e
             .metadata()
             .and_then(|m| m.modified())
@@ -160,8 +170,27 @@ pub fn clean_stale_temp() {
             .and_then(|t| t.elapsed().ok())
             .map(|d| d.as_secs() > 86_400)
             .unwrap_or(false);
-        if old {
+        if orphan || (old && owner != Some(me)) {
             let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Whether a process with this id is running.
+pub fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is closed before returning.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let mut code = 0u32;
+                let alive = GetExitCodeProcess(h, &mut code).is_err() || code == STILL_ACTIVE.0 as u32;
+                let _ = CloseHandle(h);
+                alive
+            }
+            // Access denied means it exists (another user's process).
+            Err(e) => e.code() == windows::Win32::Foundation::E_ACCESSDENIED,
         }
     }
 }

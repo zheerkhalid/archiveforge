@@ -1,6 +1,6 @@
 [package]
 name = "archiveforge"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Open, browse, extract and create archives (zip, 7z, rar, tar, gz, xz, zst, cab, iso) safely and easily"
 authors = ["Zheer Khalid (https://zheer.dev)"]
