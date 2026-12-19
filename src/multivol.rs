@@ -55,11 +55,10 @@ pub fn volumes_for(path: &Path) -> (Vec<PathBuf>, Split) {
     }
 
     // Spanned zip: name.z01, name.z02, ..., name.zip
-    let zip_base = if lower.ends_with(".zip") {
-        Some(&name[..name.len() - 4])
-    } else if lower.len() > 4
-        && lower[lower.len() - 4..].starts_with(".z")
-        && lower[lower.len() - 2..].chars().all(|c| c.is_ascii_digit())
+    let zip_base = if lower.ends_with(".zip")
+        || (lower.len() > 4
+            && lower[lower.len() - 4..].starts_with(".z")
+            && lower[lower.len() - 2..].chars().all(|c| c.is_ascii_digit()))
     {
         Some(&name[..name.len() - 4])
     } else {

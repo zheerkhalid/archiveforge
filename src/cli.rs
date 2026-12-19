@@ -254,11 +254,11 @@ pub fn format_from_name(target: &Path) -> Format {
 }
 
 fn create_options(args: &Args, target: &Path) -> Result<CreateOptions, String> {
-    let mut o = CreateOptions::default();
-    o.format = match args.value("-f") {
+    let format = match args.value("-f") {
         Some(f) => Format::parse(&f).ok_or(format!("Unknown format \"{f}\"."))?,
         None => format_from_name(target),
     };
+    let mut o = CreateOptions { format, ..CreateOptions::default() };
     if !o.format.can_create() {
         return Err(format!("ArchiveForge cannot create {} archives.", o.format));
     }

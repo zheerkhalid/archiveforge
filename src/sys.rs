@@ -271,7 +271,7 @@ pub fn notify(hwnd: isize, title: &str, text: &str) {
     // SAFETY: loading the program's own icon (resource 1) or a stock icon.
     unsafe {
         let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
-        nid.hIcon = LoadIconW(module, PCWSTR(1 as *const u16))
+        nid.hIcon = LoadIconW(module, PCWSTR(std::ptr::without_provenance::<u16>(1)) /* resource id 1 */)
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
             .unwrap_or_default();
     }

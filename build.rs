@@ -136,13 +136,18 @@ fn main() {
     write_ico(&ico, &[16, 20, 24, 32, 40, 48, 64, 256]);
     let png = render_icon(256);
     fs::write(out.join("icon-256.png"), &png).expect("write png");
-    let docs_png = PathBuf::from("docs/assets/archiveforge-icon.png");
-    if fs::read(&docs_png).ok().as_deref() != Some(&png[..]) {
-        let _ = fs::create_dir_all("docs/assets");
-        let _ = fs::write(&docs_png, &png);
+    // The build writes only under OUT_DIR. The PNG in docs/assets is
+    // committed; after changing the icon, refresh it with
+    // `FORGE_WRITE_DOCS_ICON=1 cargo build` and commit it.
+    // (scripts/package.ps1 copies the .ico from OUT_DIR for the installer.)
+    println!("cargo:rerun-if-env-changed=FORGE_WRITE_DOCS_ICON");
+    if env::var_os("FORGE_WRITE_DOCS_ICON").is_some() {
+        let docs_png = PathBuf::from("docs/assets/archiveforge-icon.png");
+        if fs::read(&docs_png).ok().as_deref() != Some(&png[..]) {
+            let _ = fs::create_dir_all("docs/assets");
+            let _ = fs::write(&docs_png, &png);
+        }
     }
-    // The installer needs the .ico at a fixed place.
-    let _ = fs::copy(&ico, "res/archiveforge.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

@@ -3,6 +3,17 @@
 What changed in each version of ArchiveForge, in plain words.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-19
+
+### Security
+
+- Updated dependencies: security fixes. serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659); yanked serde and owned_ttf_parser versions replaced.
+
+### Changed
+
+- The build no longer writes into the source folder: `docs/assets/archiveforge-icon.png` is only refreshed when `FORGE_WRITE_DOCS_ICON` is set, and the packaging script takes the installer icon from the build output.
+- Code tidied for the current Rust linter (clippy); no change in behaviour.
+
 ## [1.0.1] - 2026-12-06
 
 ### Security

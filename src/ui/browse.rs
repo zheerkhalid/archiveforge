@@ -326,7 +326,7 @@ fn make_preview(id: usize, name: &str, bytes: Vec<u8>, truncated: bool) -> Previ
         Err(_) => {
             // UTF-16 text (Windows) starts with a byte order mark.
             if sample.len() >= 2 && sample[0] == 0xFF && sample[1] == 0xFE {
-                let u: Vec<u16> = sample[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let u: Vec<u16> = sample[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 Some(String::from_utf16_lossy(&u))
             } else {
                 None

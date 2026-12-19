@@ -188,7 +188,7 @@ pub fn email_file(path: &Path) -> Result<(), String> {
     unsafe {
         let h = LoadLibraryW(PCWSTR(lib.as_ptr()))
             .map_err(|_| "No e-mail program is set up on this PC; the archive is shown in Explorer instead.".to_string())?;
-        let Some(f) = GetProcAddress(h, PCSTR(b"MAPISendMailW\0".as_ptr())) else {
+        let Some(f) = GetProcAddress(h, PCSTR(c"MAPISendMailW".as_ptr().cast())) else {
             return Err("The e-mail program does not accept attachments this way; the archive is shown in Explorer instead.".into());
         };
         let send: SendMailW = std::mem::transmute(f);

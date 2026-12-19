@@ -543,7 +543,7 @@ fn round_trip_every_writable_multi_file_format() {
     ];
     for (name, o) in cases {
         let target = s.p(name);
-        let made = make(&target, &[src.clone()], &o);
+        let made = make(&target, std::slice::from_ref(&src), &o);
         assert_eq!(made.files, vec![target.clone()], "{name}");
         // The archive holds a folder "src" with everything inside.
         let dest = s.p(&format!("out-{name}"));
@@ -570,7 +570,7 @@ fn single_file_compressors_round_trip() {
     fs::write(&file, &data).unwrap();
     for f in [Format::Gz, Format::Bz2, Format::Xz, Format::Zst, Format::Lz4] {
         let target = s.p(&format!("دەق.txt.{}", f.extension()));
-        make(&target, &[file.clone()], &opts(f));
+        make(&target, std::slice::from_ref(&file), &opts(f));
         let dest = s.p(&format!("out-{}", f.extension()));
         let rep = extract_all(&target, &dest, None).unwrap();
         assert_eq!(rep.files, 1, "{f}");
@@ -592,7 +592,7 @@ fn dates_are_kept() {
     fs::File::options().write(true).open(&f).unwrap().set_modified(when).unwrap();
     for format in [Format::Zip, Format::SevenZ, Format::TarGz] {
         let target = s.p(&format!("d.{}", format.extension()));
-        make(&target, &[f.clone()], &opts(format));
+        make(&target, std::slice::from_ref(&f), &opts(format));
         let dest = s.p(&format!("out-{}", format.extension()));
         extract_all(&target, &dest, None).unwrap();
         let got = crate::util::unix_of(fs::metadata(dest.join("old.txt")).unwrap().modified().unwrap());
@@ -629,7 +629,7 @@ fn zip_aes_passwords() {
     let s = Scratch::new("zipaes");
     let src = sample_tree(&s.0);
     let target = s.p("secret.zip");
-    make(&target, &[src.clone()], &CreateOptions { password: Some("پاسۆرد-1".into()), ..opts(Format::Zip) });
+    make(&target, std::slice::from_ref(&src), &CreateOptions { password: Some("پاسۆرد-1".into()), ..opts(Format::Zip) });
     let mut r = formats::open(&target, &OpenOptions::default()).unwrap();
     assert!(r.info().entries.iter().filter(|e| e.kind == EntryKind::File).all(|e| e.encrypted));
     assert!(r.info().entries.iter().any(|e| e.method.contains("AES")), "method shows AES");
@@ -687,7 +687,7 @@ fn sevenz_aes_with_hidden_names() {
     let src = sample_tree(&s.0);
     let target = s.p("hidden.7z");
     let o = CreateOptions { password: Some("Kurdistan🌄".into()), encrypt_names: true, ..opts(Format::SevenZ) };
-    make(&target, &[src.clone()], &o);
+    make(&target, std::slice::from_ref(&src), &o);
     // Names are hidden: opening needs the password.
     assert!(matches!(formats::open(&target, &OpenOptions::default()), Err(ArcError::NeedPassword)));
     let wrong = formats::open(&target, &OpenOptions { password: Some("x".into()), codepage: None });
@@ -932,10 +932,7 @@ fn zip_bombs_are_caught() {
     let res = extract_all(&target, &out, None);
     let written = fs::metadata(out.join("liar.bin")).map(|m| m.len()).unwrap_or(0);
     assert!(written <= 1024, "wrote {written} bytes past the declared size");
-    match res {
-        Ok(rep) => assert!(!rep.errors.is_empty(), "the lie is reported"),
-        Err(_) => {}
-    }
+    if let Ok(rep) = res { assert!(!rep.errors.is_empty(), "the lie is reported") }
 
     // 4. Too many entries: asks.
     let many: Vec<RawEntry> = (0..300).map(|i| RawEntry::stored(&format!("f{i}"), b"")).collect();
@@ -1022,7 +1019,7 @@ fn fuzz_samples(s: &Scratch) -> Vec<(String, Vec<u8>)> {
     let src = s.p("fz-src");
     fs::create_dir_all(src.join("d")).unwrap();
     fs::write(src.join("a.txt"), "سڵاو ".repeat(2000)).unwrap();
-    fs::write(src.join("d/b.bin"), content_for("x.bin")[..40_000].to_vec()).unwrap();
+    fs::write(src.join("d/b.bin"), &content_for("x.bin")[..40_000]).unwrap();
     let mut out = Vec::new();
     let cases = [
         ("s.zip", opts(Format::Zip)),
@@ -1038,7 +1035,7 @@ fn fuzz_samples(s: &Scratch) -> Vec<(String, Vec<u8>)> {
     ];
     for (name, o) in cases {
         let t = s.p(name);
-        make(&t, &[src.clone()], &o);
+        make(&t, std::slice::from_ref(&src), &o);
         out.push((name.to_string(), fs::read(&t).unwrap()));
     }
     out.push(("s.iso".into(), raw_iso()));
@@ -1112,7 +1109,7 @@ fn damaged_zip_is_reported_and_repaired() {
     let s = Scratch::new("repair");
     let src = sample_tree(&s.0);
     let target = s.p("whole.zip");
-    make(&target, &[src.clone()], &opts(Format::Zip));
+    make(&target, std::slice::from_ref(&src), &opts(Format::Zip));
     let bytes = fs::read(&target).unwrap();
     // Cut off the directory (an interrupted download).
     let cut = s.p("cut.zip");
@@ -1151,7 +1148,7 @@ fn damaged_7z_and_tar_report_errors() {
     let src = sample_tree(&s.0);
     for (name, f) in [("x.7z", Format::SevenZ), ("x.tar.xz", Format::TarXz), ("x.tar.gz", Format::TarGz)] {
         let t = s.p(name);
-        make(&t, &[src.clone()], &opts(f));
+        make(&t, std::slice::from_ref(&src), &opts(f));
         let mut b = fs::read(&t).unwrap();
         let mid = b.len() / 2;
         for i in 0..16 {
@@ -1162,10 +1159,7 @@ fn damaged_7z_and_tar_report_errors() {
         let outcome = formats::open(&bad, &OpenOptions::default()).and_then(|mut r| {
             extract::test(r.as_mut(), None, &TestPrompt::new(), &Control::new())
         });
-        match outcome {
-            Ok(t) => assert!(!t.ok(), "{name}: damage noticed"),
-            Err(_) => {}
-        }
+        if let Ok(t) = outcome { assert!(!t.ok(), "{name}: damage noticed") }
     }
 }
 
@@ -1180,7 +1174,7 @@ fn split_archives_round_trip() {
     for (name, f) in [("parts.7z", Format::SevenZ), ("parts.zip", Format::Zip), ("parts.tar.zst", Format::TarZst)] {
         let target = s.p(name);
         let o = CreateOptions { split: Some(100 * 1024), level: 1, ..opts(f) };
-        let made = make(&target, &[src.clone()], &o);
+        let made = make(&target, std::slice::from_ref(&src), &o);
         assert!(made.files.len() >= 2, "{name}: {:?}", made.files);
         assert!(made.files[0].to_string_lossy().ends_with(".001"));
         for p in &made.files[..made.files.len() - 1] {
@@ -1235,7 +1229,7 @@ fn self_extracting_archives_are_readable() {
     let src = sample_tree(&s.0);
     for f in [Format::Zip, Format::SevenZ] {
         let target = s.p(&format!("setup-{}.exe", f.extension()));
-        make(&target, &[src.clone()], &CreateOptions { sfx: true, ..opts(f) });
+        make(&target, std::slice::from_ref(&src), &CreateOptions { sfx: true, ..opts(f) });
         let bytes = fs::read(&target).unwrap();
         assert_eq!(&bytes[..2], b"MZ");
         let d = formats::detect(&target).unwrap();
@@ -1499,7 +1493,7 @@ fn update_add_replace_and_remove() {
     let p = TestPrompt::new();
     for f in [Format::Zip, Format::SevenZ, Format::TarGz] {
         let target = s.p(&format!("u.{}", f.extension()));
-        make(&target, &[src.clone()], &opts(f));
+        make(&target, std::slice::from_ref(&src), &opts(f));
         // Add into a folder of the archive.
         let (items, _) = create::plan(&[extra.join("new.txt")], &opts(f)).unwrap();
         crate::update::rewrite(&target, &items, Some("src/added"), &[], &opts(f), None, &p, &Control::new()).unwrap();
@@ -1520,7 +1514,7 @@ fn update_add_replace_and_remove() {
     }
     // Encrypted zip entries stay encrypted when other files are added.
     let target = s.p("enc.zip");
-    make(&target, &[src.clone()], &CreateOptions { password: Some("pw".into()), ..opts(Format::Zip) });
+    make(&target, std::slice::from_ref(&src), &CreateOptions { password: Some("pw".into()), ..opts(Format::Zip) });
     let (items, _) = create::plan(&[extra.join("new.txt")], &opts(Format::Zip)).unwrap();
     crate::update::rewrite(&target, &items, None, &[], &opts(Format::Zip), None, &p, &Control::new()).unwrap();
     let r = formats::open(&target, &OpenOptions::default()).unwrap();
@@ -1536,7 +1530,7 @@ fn convert_between_formats() {
     let s = Scratch::new("convert");
     let src = sample_tree(&s.0);
     let zip = s.p("a.zip");
-    make(&zip, &[src.clone()], &CreateOptions { password: Some("old".into()), ..opts(Format::Zip) });
+    make(&zip, std::slice::from_ref(&src), &CreateOptions { password: Some("old".into()), ..opts(Format::Zip) });
     let target = s.p("a.7z");
     let o = CreateOptions { password: Some("new".into()), ..opts(Format::SevenZ) };
     let made = crate::convert::convert(&zip, &target, &o, Some("old".into()), &TestPrompt::new(), &Control::new()).unwrap();
@@ -1546,7 +1540,7 @@ fn convert_between_formats() {
     assert_eq!(files_only(&read_tree(&out.join("src"))), files_only(&read_tree(&src)));
     // tar.gz -> zip
     let tgz = s.p("b.tar.gz");
-    make(&tgz, &[src.clone()], &opts(Format::TarGz));
+    make(&tgz, std::slice::from_ref(&src), &opts(Format::TarGz));
     let z = s.p("b.zip");
     crate::convert::convert(&tgz, &z, &opts(Format::Zip), None, &TestPrompt::new(), &Control::new()).unwrap();
     let out = s.p("out2");
@@ -1590,7 +1584,7 @@ fn queue_runs_jobs_with_progress() {
     assert_eq!(sums[0].size, fs::metadata(&target).unwrap().len());
     // A job asking for a password reaches the window and waits.
     let enc = s.p("enc.zip");
-    make(&enc, &[src.clone()], &CreateOptions { password: Some("x".into()), ..opts(Format::Zip) });
+    make(&enc, std::slice::from_ref(&src), &CreateOptions { password: Some("x".into()), ..opts(Format::Zip) });
     q.push(crate::jobs::JobKind::Test { archive: enc, password: None });
     match rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap() {
         crate::jobs::Ask::Password { reply, .. } => reply.send(Some("x".into())).unwrap(),
@@ -1626,7 +1620,7 @@ fn windows_tar_reads_our_archives() {
         ("i.tar.zst", opts(Format::TarZst)),
     ] {
         let target = s.p(name);
-        make(&target, &[src.clone()], &o);
+        make(&target, std::slice::from_ref(&src), &o);
         let out = s.p(&format!("tar-out-{name}"));
         fs::create_dir_all(&out).unwrap();
         let st = std::process::Command::new(&tar).arg("-xf").arg(&target).arg("-C").arg(&out).output().unwrap();

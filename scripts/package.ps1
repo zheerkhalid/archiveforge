@@ -18,8 +18,10 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force $dist | Out-Null
 
-# The build script writes the icon to res\archiveforge.ico for the installer.
-if (-not (Test-Path res\archiveforge.ico)) { throw "res\archiveforge.ico missing (the build script writes it)" }
+# The build script renders the icon into OUT_DIR; the installer takes it from res\archiveforge.ico (not committed).
+$ico = Get-ChildItem (Join-Path $bin "build") -Recurse -Filter archiveforge.ico | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $ico) { throw "archiveforge.ico not found under $bin\build" }
+Copy-Item $ico.FullName res\archiveforge.ico -Force
 
 $stage = Join-Path $dist "portable"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue

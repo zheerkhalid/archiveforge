@@ -665,7 +665,7 @@ pub fn add_to_zip<W: Write + Seek>(
             let prepared = r
                 .into_inner()
                 .unwrap()
-                .unwrap_or_else(|| Err(ArcError::Cancelled))
+                .unwrap_or(Err(ArcError::Cancelled))
                 .map_err(|e| match e {
                     ArcError::Io(io) => ArcError::Other(format!(
                         "\"{}\": {}",

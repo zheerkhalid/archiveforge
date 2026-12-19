@@ -83,14 +83,14 @@ pub fn run(mut log: impl FnMut(String)) -> bool {
 
     report(
         "Legacy Arabic code page detected",
-        (|| {
+        {
             let names = ["تقارير/التقرير.txt", "ملاحظات.txt"];
             let enc: Vec<Vec<u8>> = names.iter().filter_map(|n| crate::codepage::encode(n, 1256)).collect();
             match crate::codepage::detect(enc.iter().map(|v| v.as_slice())) {
                 1256 => Ok(()),
                 other => Err(format!("detected {other}")),
             }
-        })(),
+        },
         &mut log,
     );
     report(

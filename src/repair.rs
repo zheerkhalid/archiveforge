@@ -146,8 +146,7 @@ fn decode_entry(file: &mut File, h: &LocalHeader, next: Option<u64>, out: &mut d
                 sink(&buf[..k]).map_err(|e| e.to_string())?;
             }
             // The decoder may have read ahead; the stream's own end is what counts.
-            let total_in = d.total_in();
-            total_in
+            d.total_in()
         }
         m => return Err(format!("its compression ({}) cannot be rescued", zipcd::method_name(m))),
     };
