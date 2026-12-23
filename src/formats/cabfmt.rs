@@ -90,8 +90,11 @@ impl Reader for CabReader {
             if !want(&entry) {
                 continue;
             }
-            let mut r = cab.read_file(&self.names[i]).map_err(cab_err)?;
-            if f(&entry, Data::Stream(&mut r))? == Flow::Stop {
+            let flow = match cab.read_file(&self.names[i]) {
+                Ok(mut r) => f(&entry, Data::Stream(&mut r))?,
+                Err(e) => f(&entry, Data::Failed(cab_err(e)))?,
+            };
+            if flow == Flow::Stop {
                 break;
             }
         }

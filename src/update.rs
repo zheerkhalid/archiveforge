@@ -7,7 +7,7 @@
 //! same password. The original is only replaced once the new archive is
 //! complete.
 
-use crate::create::{self, CreateOptions, Item};
+use crate::create::{self, CreateOptions, Created, Item};
 use crate::extract::{self, Collision, ExtractOptions, FolderMode, Prompt};
 use crate::formats::{self, OpenOptions};
 use crate::model::{ArcError, ArcResult, Control, Format};
@@ -19,14 +19,35 @@ pub fn can_update(format: Format) -> bool {
     matches!(format, Format::Zip | Format::SevenZ) || format.is_tar()
 }
 
+/// A stored path as the window lists it (without a leading slash).
+fn shown(path: &str) -> &str {
+    path.trim_start_matches('/')
+}
+
+fn nothing_to_remove() -> ArcError {
+    ArcError::Other("The items to remove were not found in the archive; it was left unchanged.".into())
+}
+
+/// Replaces the archive, keeping its "downloaded from the internet" mark.
+fn put_in_place(new: &Path, archive: &Path) -> ArcResult<()> {
+    if let Some(mark) = extract::web_mark(archive) {
+        extract::write_web_mark(new, &mark);
+    }
+    create::replace_file(new, archive).map_err(|e| {
+        let _ = fs::remove_file(new);
+        ArcError::from(e)
+    })
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'))
 }
 
 fn under(name: &str, prefix: &str) -> bool {
-    let n = name.trim_end_matches('/');
-    let p = prefix.trim_end_matches('/');
-    same_name(n, p) || (n.len() > p.len() && n[..p.len()].eq_ignore_ascii_case(p) && n.as_bytes()[p.len()] == b'/')
+    // Bytes: a text slice would panic in the middle of a non-Latin letter.
+    let n = name.trim_end_matches('/').as_bytes();
+    let p = prefix.trim_end_matches('/').as_bytes();
+    n.eq_ignore_ascii_case(p) || (n.len() > p.len() && n[..p.len()].eq_ignore_ascii_case(p) && n[p.len()] == b'/')
 }
 
 /// Adds `items` to `archive` (items with the same name replace the old
@@ -43,7 +64,7 @@ pub fn rewrite(
     password: Option<String>,
     prompt: &dyn Prompt,
     ctl: &Control,
-) -> ArcResult<()> {
+) -> ArcResult<Created> {
     let d = formats::detect(archive)?;
     if !can_update(d.format) {
         return Err(ArcError::Unsupported(format!(
@@ -71,13 +92,23 @@ pub fn rewrite(
     opts.split = None;
     opts.sfx = false;
     if d.format == Format::Zip {
+        // New items in an encrypted zip are encrypted too.
+        if opts.password.is_none() && password.is_some() {
+            let r = formats::open(archive, &OpenOptions::default())?;
+            if r.info().any_encrypted() {
+                opts.password = password;
+            }
+        }
         return rewrite_zip(archive, &items, remove, &opts, ctl);
     }
 
     // Unpack, change, pack again.
-    let mut reader = formats::open(archive, &OpenOptions { password: password.clone(), codepage: None })?;
-    let work = crate::sys::work_dir("update");
-    let result = (|| -> ArcResult<()> {
+    let mut reader = formats::open(archive, &OpenOptions { password: password.clone(), codepage: opts.names_codepage })?;
+    if !remove.is_empty() && !reader.info().entries.iter().any(|e| remove.iter().any(|r| under(shown(&e.path), r))) {
+        return Err(nothing_to_remove());
+    }
+    let work = crate::sys::work_dir_for("update", reader.info().total_size(), archive);
+    let result = (|| -> ArcResult<Created> {
         fs::create_dir_all(&work)?;
         let mut xo = ExtractOptions::new(&work);
         xo.folder = FolderMode::Never;
@@ -88,7 +119,7 @@ pub fn rewrite(
             .info()
             .entries
             .iter()
-            .filter(|e| !remove.iter().any(|r| under(&e.path, r)))
+            .filter(|e| !remove.iter().any(|r| under(shown(&e.path), r)))
             .filter(|e| !items.iter().any(|i| same_name(&i.name, &e.path)))
             .map(|e| e.id)
             .collect();
@@ -142,9 +173,9 @@ pub fn rewrite(
         let tmp = archive.with_extension("afnew");
         let made = create::create(&tmp, &all, &o, ctl);
         match made {
-            Ok(_) => {
-                create::replace_file(&tmp, archive)?;
-                Ok(())
+            Ok(made) => {
+                put_in_place(&tmp, archive)?;
+                Ok(made)
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
@@ -156,24 +187,38 @@ pub fn rewrite(
     result
 }
 
-fn rewrite_zip(archive: &Path, items: &[Item], remove: &[String], opts: &CreateOptions, ctl: &Control) -> ArcResult<()> {
+fn rewrite_zip(archive: &Path, items: &[Item], remove: &[String], opts: &CreateOptions, ctl: &Control) -> ArcResult<Created> {
     let map = crate::formats::zipfmt::map_zip_err;
     let mut src = zip::ZipArchive::new(fs::File::open(archive)?).map_err(map)?;
+    let names = formats::zipfmt::shown_names(archive, opts.names_codepage)?;
     let tmp = create::temp_name(archive);
+    let mut removed = 0usize;
+    let (items, mut skipped) = create::readable(items, ctl)?;
+    let unreadable = skipped.len();
     let result = (|| -> ArcResult<()> {
         let out = std::io::BufWriter::new(fs::File::create(&tmp)?);
         let mut zw = zip::ZipWriter::new(out);
-        // Folders the new items need, which the archive may lack.
+        zw.set_raw_comment(src.comment().into()).map_err(map)?;
         for i in 0..src.len() {
             ctl.check()?;
             let f = src.by_index_raw(i).map_err(map)?;
-            let name = String::from_utf8_lossy(f.name_raw()).replace('\\', "/");
-            if remove.iter().any(|r| under(&name, r)) || items.iter().any(|it| same_name(&it.name, &name)) {
+            let name = match names.get(f.name_raw()) {
+                Some(n) => n.clone(),
+                None => crate::model::normalize_path(&String::from_utf8_lossy(f.name_raw())),
+            };
+            if remove.iter().any(|r| under(shown(&name), r)) {
+                removed += 1;
+                continue;
+            }
+            if items.iter().any(|it| same_name(&it.name, &name)) {
                 continue;
             }
             zw.raw_copy_file(f).map_err(map)?;
         }
-        create::add_to_zip(&mut zw, items, opts, ctl)?;
+        if !remove.is_empty() && removed == 0 {
+            return Err(nothing_to_remove());
+        }
+        create::add_to_zip(&mut zw, &items, opts, ctl)?;
         let mut w = zw.finish().map_err(map)?;
         std::io::Write::flush(&mut w)?;
         Ok(())
@@ -181,8 +226,14 @@ fn rewrite_zip(archive: &Path, items: &[Item], remove: &[String], opts: &CreateO
     match result {
         Ok(()) => {
             drop(src);
-            create::replace_file(&tmp, archive)?;
-            Ok(())
+            put_in_place(&tmp, archive)?;
+            Ok(Created {
+                files: vec![archive.to_path_buf()],
+                items: items.len(),
+                skipped: std::mem::take(&mut skipped),
+                unreadable,
+                ..Default::default()
+            })
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);

@@ -175,6 +175,24 @@ pub fn parse_size(text: &str) -> Option<u64> {
     Some((v * mult as f64) as u64)
 }
 
+/// Reads a JSON settings file. A file that cannot be understood is kept
+/// beside it as `<name>.damaged` (the next save would overwrite it).
+pub fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let Ok(bytes) = std::fs::read(path) else {
+        return T::default();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(v) => v,
+        Err(_) => {
+            let mut keep = path.as_os_str().to_os_string();
+            keep.push(".damaged");
+            let _ = std::fs::copy(path, PathBuf::from(keep));
+            T::default()
+        }
+    }
+}
+
 /// The file name of a path as text.
 pub fn file_name(path: &Path) -> String {
     path.file_name()

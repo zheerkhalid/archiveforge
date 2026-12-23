@@ -24,6 +24,8 @@ pub enum Data<'a> {
     /// Already written to this temporary file (the RAR library writes files
     /// itself); the receiver may move it.
     File(PathBuf),
+    /// This one item cannot be read (the others can).
+    Failed(ArcError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,7 +278,7 @@ pub fn open(path: &Path, opts: &OpenOptions) -> ArcResult<Box<dyn Reader>> {
             Format::Rar => Box::new(rar::RarReader::open(path, &d, opts)?),
             Format::Cab => Box::new(cabfmt::CabReader::open(path, &d)?),
             Format::Iso => Box::new(iso::IsoReader::open(path, &d)?),
-            f if f.is_tar() || f.single_stream() => Box::new(tarfmt::TarReader::open(path, &d)?),
+            f if f.is_tar() || f.single_stream() => Box::new(tarfmt::TarReader::open(path, &d, opts)?),
             f => return Err(ArcError::Unsupported(format!("{f} cannot be read."))),
         })
     })?;
@@ -347,6 +349,7 @@ pub fn read_entry(
         &mut |_e, data| {
             let mut buf = Vec::new();
             match data {
+                Data::Failed(e) => return Err(e),
                 Data::Stream(r) => {
                     r.take(max).read_to_end(&mut buf)?;
                 }

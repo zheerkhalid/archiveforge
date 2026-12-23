@@ -139,6 +139,7 @@ pub fn jobs() -> Vec<JobView> {
         items: 5_310,
         bytes_in: 9_120_330_000,
         bytes_out: 2_904_118_220,
+        unreadable: 0,
         skipped: Vec::new(),
     };
     vec![

@@ -289,6 +289,11 @@ impl Seek for Joined {
 /// Writes one archive as parts of `size` bytes: `base.001`, `base.002`, …
 /// Seeking back (archive formats write their header last) works across
 /// parts. If everything fits in one part, it gets the plain name.
+///
+/// The parts are written under temporary names and only take their real
+/// ones when all are complete: a set of the same name from an earlier run
+/// survives a failure or cancel, and is then replaced as a whole (left-over
+/// higher parts would be read as part of the new archive).
 pub struct VolumeWriter {
     base: PathBuf,
     size: u64,
@@ -320,9 +325,13 @@ impl VolumeWriter {
         PathBuf::from(s)
     }
 
+    fn temp_path(base: &Path, n: usize) -> PathBuf {
+        crate::create::temp_name(&Self::part_path(base, n))
+    }
+
     fn file(&mut self, i: usize) -> io::Result<&mut File> {
         while self.files.len() <= i {
-            let p = Self::part_path(&self.base, self.files.len() + 1);
+            let p = Self::temp_path(&self.base, self.files.len() + 1);
             let f = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -337,17 +346,57 @@ impl VolumeWriter {
     /// Closes the parts and returns their paths.
     pub fn finish(mut self) -> io::Result<Vec<PathBuf>> {
         for f in &mut self.files {
-            f.flush()?;
+            f.sync_all()?;
         }
         let n = self.files.len();
         self.files.clear();
-        if n == 1 {
-            let first = Self::part_path(&self.base, 1);
-            let _ = std::fs::remove_file(&self.base);
-            std::fs::rename(&first, &self.base)?;
-            return Ok(vec![self.base.clone()]);
+        let r = Self::put_in_place(&self.base, n);
+        if r.is_err() {
+            for i in 1..=n {
+                let _ = std::fs::remove_file(Self::temp_path(&self.base, i));
+            }
         }
-        Ok((1..=n).map(|i| Self::part_path(&self.base, i)).collect())
+        r
+    }
+
+    fn put_in_place(base: &Path, n: usize) -> io::Result<Vec<PathBuf>> {
+        if n == 1 {
+            crate::create::replace_file(&Self::temp_path(base, 1), base)?;
+            return Ok(vec![base.to_path_buf()]);
+        }
+        let aside = |p: &Path| {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(".afold");
+            PathBuf::from(s)
+        };
+        let old: Vec<PathBuf> = (1..).map(|i| Self::part_path(base, i)).take_while(|p| p.exists()).collect();
+        let mut moved = 0;
+        let mut done = Vec::new();
+        let result = (|| -> io::Result<()> {
+            for p in &old {
+                std::fs::rename(p, aside(p))?;
+                moved += 1;
+            }
+            for i in 1..=n {
+                let p = Self::part_path(base, i);
+                std::fs::rename(Self::temp_path(base, i), &p)?;
+                done.push(p);
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            for p in &done {
+                let _ = std::fs::remove_file(p);
+            }
+            for p in &old[..moved] {
+                let _ = std::fs::rename(aside(p), p);
+            }
+            return Err(e);
+        }
+        for p in &old {
+            let _ = std::fs::remove_file(aside(p));
+        }
+        Ok(done)
     }
 
     /// Removes every part written so far (after a failure or cancel).
@@ -355,7 +404,7 @@ impl VolumeWriter {
         let n = self.files.len();
         self.files.clear();
         for i in 1..=n {
-            let _ = std::fs::remove_file(Self::part_path(&self.base, i));
+            let _ = std::fs::remove_file(Self::temp_path(&self.base, i));
         }
     }
 }

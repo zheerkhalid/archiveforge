@@ -87,6 +87,9 @@ fn main() -> eframe::Result<()> {
         None => ("open".into(), args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect()),
     };
 
+    // Full paths: the window that takes them may run in another folder.
+    let paths: Vec<PathBuf> = paths.into_iter().map(|p| std::path::absolute(&p).unwrap_or(p)).collect();
+
     // One window: further copies hand their paths over and exit.
     let Some(_instance) = sys::single_instance("ArchiveForge.Window") else {
         if !paths.is_empty() {

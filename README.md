@@ -13,7 +13,7 @@ Browse a zip, 7z, RAR, tar or ISO like a folder, preview files without unpacking
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-F5A623?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-11.5%20MB-B44512?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-11.7%20MB-B44512?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,7 +22,7 @@ Browse a zip, 7z, RAR, tar or ISO like a folder, preview files without unpacking
   <img alt="Safe extraction" src="https://img.shields.io/badge/zip--slip%20%26%20zip%20bombs-blocked-0D8376?style=flat-square" />
   <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-0D8376?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-0D8376?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-77%20passing-0D8376?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-94%20passing-0D8376?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -40,7 +40,7 @@ Browse a zip, 7z, RAR, tar or ISO like a folder, preview files without unpacking
 ---
 
 > [!NOTE]
-> **First release.** Every format was tested with archives that ArchiveForge's own tests build, including deliberately malicious ones (zip-slip paths, absolute paths, links that point outside, zip bombs, truncated and corrupted files, wrong passwords, Arabic and Kurdish names in UTF-8 and in the old Windows-1256 code page). Archives it creates were cross-checked with Windows' own `tar.exe`, and RAR reading was tested with the RAR 4 and RAR 5 samples that come with the UnRAR library. **Not yet tested:** very large archives (tens of GB), RAR archives from the newest WinRAR versions, real damaged downloads, and the installer itself.
+> Every format was tested with archives that ArchiveForge's own tests build, including deliberately malicious ones (zip-slip paths, absolute paths, links that point outside, zip bombs, truncated and corrupted files, wrong passwords, Arabic and Kurdish names in UTF-8 and in the old Windows-1256 code page). Archives it creates were cross-checked with Windows' own `tar.exe`, and RAR reading was tested with the RAR 4 and RAR 5 samples that come with the UnRAR library. **Not yet tested:** very large archives (tens of GB), RAR archives from the newest WinRAR versions, real damaged downloads, and the installer itself.
 
 ## ✨ Features
 
@@ -55,7 +55,7 @@ Browse a zip, 7z, RAR, tar or ISO like a folder, preview files without unpacking
 - **Drag files out** to Explorer, **drop files in** to add them (zip, 7z, tar)
 - **Double-click** opens a file with its program; the temporary copy is deleted when ArchiveForge closes
 - **Test** an archive: every file is read and its checksum checked
-- Old archives with names in a legacy code page (DOS 437, Arabic 1256, Cyrillic, Greek, Japanese…) are **detected and shown correctly**; Kurdish and Arabic names are drawn joined and right to left
+- Old archives with names in a legacy code page (DOS 437, Arabic 1256, Cyrillic, Greek, Japanese…) are **detected and shown correctly**, and you can pick another language if the guess is wrong; Kurdish and Arabic names are drawn joined and right to left
 
 </td>
 <td width="50%" valign="top">
@@ -81,7 +81,7 @@ Browse a zip, 7z, RAR, tar or ISO like a folder, preview files without unpacking
 - **Split** into parts: 4 GB for FAT32 USB sticks, 2 GB, CD and e-mail sizes or your own size
 - **Self-extracting** `.exe` that runs on any Windows PC
 - **Leave out** patterns (`*.tmp`, `node_modules/`, `.git/`) and hidden files
-- **Add to or remove from** an existing zip, 7z or tar
+- **Add to or remove from** an existing zip, 7z or tar; when the archive already exists you choose: add, replace or keep both
 
 </td>
 <td valign="top">
@@ -176,7 +176,7 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/archiveforge
 |---|---|
 | `ArchiveForge-Setup.exe` | Installer with shortcuts, the optional Explorer menu and "Open with" entry, and an uninstaller |
 | `ArchiveForge-x.y.z-portable-x64.zip` | Portable: unzip and run |
-| `ArchiveForge.exe` | The bare 11.5 MB EXE |
+| `ArchiveForge.exe` | The bare 11.7 MB EXE |
 
 ArchiveForge works without administrator rights. Settings and saved passwords are kept in `%LOCALAPPDATA%\ArchiveForge`; temporary copies (for opening a file or dragging it out) live in `%TEMP%\ArchiveForge` and are removed when the window closes.
 
@@ -196,7 +196,7 @@ Good to know:
 
 | Command | What it does |
 |---|---|
-| `archiveforge x photos.zip -o D:\Photos` | Extract (smart folder; `--overwrite`, `--rename` or `--skip` for existing files) |
+| `archiveforge x photos.zip -o D:\Photos` | Extract (smart folder; `--overwrite`, `--rename` or `--skip` for existing files; `--codepage 1256` for old names) |
 | `archiveforge a backup.7z Documents -p secret --split 4g-fat32` | Create (or add to an existing zip, 7z or tar) |
 | `archiveforge a site.tar.zst www --exclude node_modules/ -l 9` | Create a tar.zst, leaving folders out |
 | `archiveforge t archive.rar` | Test every file |

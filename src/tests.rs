@@ -2130,3 +2130,422 @@ fn cancel_latency() {
     let left = read_tree(&s.p("out"));
     assert!(left.values().all(|v| v.is_none()), "no files left: {:?}", left.keys().collect::<Vec<_>>());
 }
+
+// ---------------------------------------------------------------------------
+// Regressions from the 1.1.0 review
+// ---------------------------------------------------------------------------
+
+/// Extracts everything straight into `dest` with the given collision rule.
+fn extract_with(archive: &Path, dest: &Path, collision: Collision) -> extract::Report {
+    let mut r = formats::open(archive, &OpenOptions::default()).unwrap();
+    let mut o = ExtractOptions::new(dest);
+    o.folder = FolderMode::Never;
+    o.collision = collision;
+    extract::extract(r.as_mut(), &o, &TestPrompt::new(), &Control::new()).unwrap()
+}
+
+#[test]
+#[allow(clippy::permissions_set_readonly_false)]
+fn downloaded_mark_reaches_read_only_files_and_dates_stay() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let s = Scratch::new("motw-ro");
+    let src = s.p("tool.js");
+    fs::write(&src, b"alert(1)").unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    fs::OpenOptions::new().write(true).open(&src).unwrap().set_modified(old).unwrap();
+    let mut p = fs::metadata(&src).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(&src, p.clone()).unwrap();
+    // 7z stores the read-only attribute.
+    let target = s.p("download.7z");
+    make(&target, std::slice::from_ref(&src), &opts(Format::SevenZ));
+    p.set_readonly(false);
+    fs::set_permissions(&src, p).unwrap();
+    fs::write(format!("{}:Zone.Identifier", target.display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    extract_all(&target, &s.p("out"), None).unwrap();
+    let got = s.p("out/tool.js");
+    let m = fs::metadata(&got).unwrap();
+    assert!(m.permissions().readonly());
+    let mark = fs::read_to_string(format!("{}:Zone.Identifier", got.display())).expect("the mark must be there");
+    assert!(mark.contains("ZoneId=3"));
+    assert_eq!(crate::util::unix_of(m.modified().unwrap()), 1_500_000_000, "the mark must not change the date");
+    let mut p = m.permissions();
+    p.set_readonly(false);
+    fs::set_permissions(&got, p).unwrap();
+
+    // A file that is open in another program is reported; the others go on.
+    let tar = s.p("t.tar");
+    fs::write(&tar, raw_tar(&[("a.txt", b'0', "", b"1"), ("b.txt", b'0', "", b"2"), ("c.txt", b'0', "", b"3")])).unwrap();
+    let out = s.p("busy");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("b.txt"), b"in use").unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(out.join("b.txt")).unwrap();
+    let rep = extract_with(&tar, &out, Collision::Overwrite);
+    assert_eq!((rep.files, rep.errors.len()), (2, 1), "{rep:?}");
+    drop(lock);
+    assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"in use");
+    assert_eq!(fs::read(out.join("c.txt")).unwrap(), b"3");
+}
+
+#[test]
+fn gz_files_in_several_pieces_unpack() {
+    let s = Scratch::new("gz-members");
+    let gz = |d: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(d).unwrap();
+        e.finish().unwrap()
+    };
+    // As rotated logs and bgzip files are: the recorded size is only that
+    // of the last piece (here 0).
+    let mut bytes = gz(b"first half, ");
+    bytes.extend(gz(b"second half"));
+    bytes.extend(gz(b""));
+    let target = s.p("log.txt.gz");
+    fs::write(&target, bytes).unwrap();
+    extract_all(&target, &s.p("out"), None).unwrap();
+    assert_eq!(fs::read(s.p("out/log.txt")).unwrap(), b"first half, second half");
+    let mut r = formats::open(&target, &OpenOptions::default()).unwrap();
+    let t = extract::test(r.as_mut(), None, &TestPrompt::new(), &Control::new()).unwrap();
+    assert!(t.ok(), "{t:?}");
+}
+
+#[test]
+fn one_unreadable_zip_item_does_not_stop_the_others() {
+    let s = Scratch::new("zip-partial");
+    let target = s.p("mixed.zip");
+    // Method 1 ("Shrink") cannot be read; one name appears twice.
+    let odd = RawEntry { method: 1, ..RawEntry::stored("old.txt", b"shrunk") };
+    write_zip_file(
+        &target,
+        &[RawEntry::stored("a.txt", b"a"), odd, RawEntry::stored("two.txt", b"first"), RawEntry::stored("two.txt", b"second one"), RawEntry::stored("z.txt", b"z")],
+    );
+    let rep = extract_with(&target, &s.p("out"), Collision::Skip);
+    assert_eq!(rep.files, 3, "{rep:?}");
+    let failed: Vec<&str> = rep.errors.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(failed, ["old.txt", "two.txt"], "every missing item is reported");
+    assert_eq!(fs::read(s.p("out/two.txt")).unwrap(), b"second one");
+    assert_eq!(fs::read(s.p("out/z.txt")).unwrap(), b"z");
+    let mut r = formats::open(&target, &OpenOptions::default()).unwrap();
+    let t = extract::test(r.as_mut(), None, &TestPrompt::new(), &Control::new()).unwrap();
+    assert_eq!((t.files, t.failed.len()), (3, 2));
+}
+
+#[test]
+fn names_that_clash_on_windows_are_both_kept() {
+    let s = Scratch::new("case-clash");
+    let tar = s.p("linux.tar");
+    let entries: &[(&str, u8, &str, &[u8])] =
+        &[("Read.txt", b'0', "", b"upper"), ("read.txt", b'0', "", b"lower"), ("log", b'0', "", b"old"), ("log", b'0', "", b"new")];
+    fs::write(&tar, raw_tar(entries)).unwrap();
+    for (n, c) in [Collision::Overwrite, Collision::Skip].into_iter().enumerate() {
+        let out = s.p(&format!("out{n}"));
+        let rep = extract_with(&tar, &out, c);
+        assert_eq!((rep.renamed, rep.skipped_existing), (1, 0), "{c:?}: {rep:?}");
+        assert_eq!(fs::read(out.join("Read.txt")).unwrap(), b"upper", "{c:?}");
+        assert_eq!(fs::read(out.join("read (2).txt")).unwrap(), b"lower", "{c:?}");
+        // The later copy in a tar is the newer version.
+        assert_eq!(fs::read(out.join("log")).unwrap(), b"new", "{c:?}");
+    }
+}
+
+#[test]
+fn hard_links_work_when_a_sub_folder_is_extracted() {
+    let s = Scratch::new("hardlink-base");
+    let tar = s.p("h.tar");
+    fs::write(&tar, raw_tar(&[("./d/a.txt", b'0', "", b"data"), ("./d/b.txt", b'1', "./d/a.txt", b"")])).unwrap();
+    let mut r = formats::open(&tar, &OpenOptions::default()).unwrap();
+    assert_eq!(r.info().entries[0].path, "d/a.txt", "\"./\" is not a folder");
+    let mut o = ExtractOptions::new(s.p("out"));
+    o.folder = FolderMode::Never;
+    o.base = Some("d".into());
+    let rep = extract::extract(r.as_mut(), &o, &TestPrompt::new(), &Control::new()).unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+    assert_eq!(fs::read(s.p("out/b.txt")).unwrap(), b"data");
+    // "tar czf x.tgz ." with several items still gets a folder of its own.
+    let many = s.p("many.tar");
+    fs::write(&many, raw_tar(&[("./", b'5', "", b""), ("./a", b'0', "", b"1"), ("./b", b'0', "", b"2")])).unwrap();
+    let mut r = formats::open(&many, &OpenOptions::default()).unwrap();
+    let rep = extract::extract(r.as_mut(), &ExtractOptions::new(s.p("smart")), &TestPrompt::new(), &Control::new()).unwrap();
+    assert_eq!(rep.dest, s.p("smart").join("many"));
+}
+
+#[test]
+fn a_cancelled_password_leaves_no_empty_folder() {
+    let s = Scratch::new("pw-folder");
+    let src = sample_tree(&s.0);
+    let target = s.p("locked.zip");
+    make(&target, &[src.join("readme.txt"), src.join("deep")], &CreateOptions { password: Some("pw".into()), ..opts(Format::Zip) });
+    let dest = s.p("dest");
+    let mut r = formats::open(&target, &OpenOptions::default()).unwrap();
+    let e = extract::extract(r.as_mut(), &ExtractOptions::new(&dest), &TestPrompt::with_passwords(&["wrong"]), &Control::new());
+    assert!(matches!(e, Err(ArcError::WrongPassword)), "{e:?}");
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+}
+
+#[test]
+fn a_new_split_set_replaces_the_old_one_only_when_complete() {
+    let s = Scratch::new("split-replace");
+    let big = s.p("big.bin");
+    let small = s.p("small.bin");
+    fs::write(&big, content_for("x.bin")).unwrap();
+    fs::write(&small, &content_for("x.bin")[..100_000]).unwrap();
+    let o = CreateOptions { split: Some(64 * 1024), level: 0, ..opts(Format::Zip) };
+    let target = s.p("set.zip");
+    assert!(make(&target, std::slice::from_ref(&big), &o).files.len() >= 5);
+    let before = files_only(&read_tree(&s.0));
+    // Cancelled: every part of the old set is as it was.
+    let (items, _) = create::plan(std::slice::from_ref(&small), &o).unwrap();
+    let ctl = Control::new();
+    let mut w = crate::multivol::VolumeWriter::new(&target, 64 * 1024).unwrap();
+    w.write_all(&[7u8; 100_000]).unwrap();
+    w.discard();
+    ctl.cancel();
+    assert!(create::create(&target, &items, &o, &ctl).is_err());
+    assert_eq!(files_only(&read_tree(&s.0)), before);
+    // Complete: no part of the old, longer set is left to be read with it.
+    let made = make(&target, std::slice::from_ref(&small), &o);
+    assert_eq!(made.files.len(), 2);
+    let rep = extract_with(&made.files[0], &s.p("out"), Collision::Skip);
+    assert_eq!((rep.files, rep.errors.len()), (1, 0));
+    assert_eq!(fs::read(s.p("out/small.bin")).unwrap(), fs::read(&small).unwrap());
+    assert!(!s.p("set.zip.003").exists());
+}
+
+#[test]
+fn locked_files_are_left_out_and_reported() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let s = Scratch::new("locked");
+    let dir = s.p("docs");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("free.txt"), b"free").unwrap();
+    fs::write(dir.join("locked.txt"), b"locked").unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("locked.txt")).unwrap();
+    for f in [Format::Zip, Format::SevenZ, Format::TarGz] {
+        let target = s.p(&format!("l.{}", f.extension()));
+        let made = make(&target, std::slice::from_ref(&dir), &opts(f));
+        assert_eq!(made.unreadable, 1, "{f}");
+        assert!(made.skipped[0].starts_with("docs/locked.txt"), "{:?}", made.skipped);
+        let out = s.p(&format!("out-{f}"));
+        extract_all(&target, &out, None).unwrap();
+        assert_eq!(files_only(&read_tree(&out)).into_iter().collect::<Vec<_>>(), [("docs/free.txt".to_string(), b"free".to_vec())]);
+        // The same when adding to an archive.
+        let (items, _) = create::plan(std::slice::from_ref(&dir), &opts(f)).unwrap();
+        let made = crate::update::rewrite(&target, &items, None, &[], &opts(f), None, &TestPrompt::new(), &Control::new()).unwrap();
+        assert_eq!(made.unreadable, 1, "{f}");
+    }
+    // Only locked files: an error with the reason, and no archive.
+    let e = create::plan(&[dir.join("locked.txt")], &opts(Format::Zip)).map(|(i, _)| create::create(&s.p("none.zip"), &i, &opts(Format::Zip), &Control::new()));
+    assert!(e.unwrap().unwrap_err().to_string().contains("locked.txt"));
+    assert!(!s.p("none.zip").exists());
+    drop(lock);
+}
+
+#[test]
+fn same_names_from_two_folders_and_whole_drives_get_usable_names() {
+    let s = Scratch::new("same-name");
+    for d in ["one", "two"] {
+        fs::create_dir_all(s.p(d)).unwrap();
+        fs::write(s.p(d).join("Report.txt"), d).unwrap();
+    }
+    for f in [Format::Zip, Format::SevenZ, Format::Tar] {
+        let target = s.p(&format!("both.{}", f.extension()));
+        make(&target, &[s.p("one/Report.txt"), s.p("two/Report.txt")], &opts(f));
+        let out = s.p(&format!("out-{f}"));
+        extract_all(&target, &out, None).unwrap();
+        assert_eq!(fs::read(out.join("Report.txt")).unwrap(), b"one", "{f}");
+        assert_eq!(fs::read(out.join("Report (2).txt")).unwrap(), b"two", "{f}");
+    }
+    assert_eq!(create::suggest_name(&[PathBuf::from("Q:\\")], Format::Zip), PathBuf::from("Q:\\Q.zip"));
+}
+
+/// A file that grows while it is read must not break a tar.
+#[test]
+fn growing_files_keep_a_tar_whole() {
+    let s = Scratch::new("growing");
+    let dir = s.p("logs");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.log"), vec![b'x'; 30_000_000]).unwrap();
+    fs::write(dir.join("b.txt"), b"after").unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s2, log) = (stop.clone(), dir.join("a.log"));
+    let writer = std::thread::spawn(move || {
+        let mut f = fs::OpenOptions::new().append(true).open(log).unwrap();
+        while !s2.load(Ordering::SeqCst) {
+            f.write_all(&[b'y'; 10_000]).unwrap();
+        }
+    });
+    let target = s.p("logs.tar");
+    let r = create::plan(&[dir], &opts(Format::Tar)).map(|(i, _)| create::create(&target, &i, &opts(Format::Tar), &Control::new()));
+    stop.store(true, Ordering::SeqCst);
+    writer.join().unwrap();
+    r.unwrap().unwrap();
+    let rep = extract_with(&target, &s.p("out"), Collision::Skip);
+    assert_eq!(rep.files, 2);
+    assert_eq!(fs::read(s.p("out/logs/b.txt")).unwrap(), b"after");
+}
+
+#[test]
+fn legacy_names_can_be_removed_and_their_code_page_chosen() {
+    let s = Scratch::new("legacy-change");
+    let target = s.p("old.zip");
+    let enc = |n: &str| crate::codepage::encode(n, 1256).unwrap();
+    write_zip_file(
+        &target,
+        &[RawEntry::raw_name(enc("ملفات/تقرير.txt"), b"1"), RawEntry::raw_name(enc("ملفات/صورة.jpg"), b"2")],
+    );
+    let p = TestPrompt::new();
+    let new = s.p("هەولێر.txt");
+    fs::write(&new, b"3").unwrap();
+    let (items, _) = create::plan(&[new], &opts(Format::Zip)).unwrap();
+    crate::update::rewrite(&target, &items, None, &["ملفات/صورة.jpg".into()], &opts(Format::Zip), None, &p, &Control::new()).unwrap();
+    let r = formats::open(&target, &OpenOptions::default()).unwrap();
+    let names: Vec<&str> = r.info().entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(names, ["ملفات/تقرير.txt", "هەولێر.txt"], "removed, and the other name still reads right");
+    // Nothing to remove is an error, not "updated".
+    let before = fs::read(&target).unwrap();
+    assert!(crate::update::rewrite(&target, &[], None, &["nope".into()], &opts(Format::Zip), None, &p, &Control::new()).is_err());
+    assert_eq!(fs::read(&target).unwrap(), before);
+
+    // Another code page can be chosen, for zip and tar, and extraction uses it.
+    let zip = s.p("cyr.zip");
+    write_zip_file(&zip, &[RawEntry::raw_name(crate::codepage::encode("Отчёт.txt", 1251).unwrap(), b"r")]);
+    let mut o = ExtractOptions::new(s.p("cyr"));
+    o.folder = FolderMode::Never;
+    o.codepage = Some(1256);
+    let job = |o: ExtractOptions| crate::jobs::JobKind::Extract { archive: zip.clone(), opts: o, delete_after: false, open_after: false };
+    crate::jobs::run(&job(o.clone()), &p, &Control::new(), &Default::default()).unwrap();
+    assert!(!s.p("cyr/Отчёт.txt").exists());
+    o.codepage = Some(1251);
+    crate::jobs::run(&job(o), &p, &Control::new(), &Default::default()).unwrap();
+    assert!(s.p("cyr/Отчёт.txt").exists());
+}
+
+#[test]
+fn files_added_to_an_encrypted_zip_are_encrypted() {
+    let s = Scratch::new("add-encrypted");
+    let src = sample_tree(&s.0);
+    let target = s.p("enc.zip");
+    make(&target, std::slice::from_ref(&src), &CreateOptions { password: Some("pw".into()), ..opts(Format::Zip) });
+    fs::write(s.p("secret.txt"), b"secret").unwrap();
+    let job = crate::jobs::JobKind::Change {
+        archive: target.clone(),
+        inputs: vec![s.p("secret.txt")],
+        base: None,
+        remove: Vec::new(),
+        opts: opts(Format::Zip),
+        password: None,
+    };
+    let before = fs::read(&target).unwrap();
+    // No password: nothing is added in the clear.
+    let r = crate::jobs::run(&job, &TestPrompt::new(), &Control::new(), &Default::default());
+    assert!(matches!(r, Err(ArcError::NeedPassword)), "{r:?}");
+    assert_eq!(fs::read(&target).unwrap(), before);
+    // A mistyped one is noticed.
+    let p = TestPrompt::with_passwords(&["wrong", "pw"]);
+    crate::jobs::run(&job, &p, &Control::new(), &Default::default()).unwrap();
+    let r = formats::open(&target, &OpenOptions::default()).unwrap();
+    assert!(r.info().entries.iter().all(|e| e.is_dir() || e.encrypted));
+    extract_all(&target, &s.p("out"), Some("pw")).unwrap();
+    assert_eq!(fs::read(s.p("out/secret.txt")).unwrap(), b"secret");
+}
+
+#[test]
+fn passwords_are_only_saved_when_ticked_and_correct() {
+    let s = Scratch::new("remember");
+    let src = sample_tree(&s.0);
+    let target = s.p("e.zip");
+    make(&target, std::slice::from_ref(&src), &CreateOptions { password: Some("right".into()), ..opts(Format::Zip) });
+    let dir = s.p("data");
+    let pol = crate::jobs::PasswordPolicy { remember: true, try_saved: false, dir: dir.clone() };
+    let run = |tick: bool| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prompt = crate::jobs::AskPrompt::new(tx, std::sync::Arc::new(|| {}), Vec::new(), Control::new());
+        let job = crate::jobs::JobKind::Test { archive: target.clone(), password: None };
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| crate::jobs::run(&job, &prompt, &Control::new(), &pol).map(|_| ()));
+            for pw in ["wrong", "right"] {
+                if let crate::jobs::Ask::Password { reply, keep, .. } = rx.recv().unwrap() {
+                    keep.store(tick, Ordering::SeqCst);
+                    reply.send(Some(pw.into())).unwrap();
+                }
+            }
+            h.join().unwrap().unwrap();
+        });
+        crate::passwords::Vault::load(&dir).passwords()
+    };
+    assert!(run(false).is_empty(), "not ticked: not saved");
+    assert_eq!(run(true), ["right"]);
+}
+
+#[test]
+fn repair_ignores_zips_inside_the_zip() {
+    let s = Scratch::new("repair-nested");
+    let inner = raw_zip(&[RawEntry::stored("inner.txt", b"inside")], None).remove(0);
+    let mut bytes = raw_zip(&[RawEntry::stored("nested.zip", &inner), RawEntry::stored("b.txt", b"b")], None).remove(0);
+    bytes.truncate(bytes.len() - 60);
+    let src = s.p("cut.zip");
+    fs::write(&src, bytes).unwrap();
+    let rep = crate::repair::repair_zip(&src, &s.p("fixed.zip"), &Control::new()).unwrap();
+    assert_eq!(rep.recovered, ["nested.zip", "b.txt"]);
+    extract_all(&s.p("fixed.zip"), &s.p("out"), None).unwrap();
+    assert_eq!(fs::read(s.p("out/nested.zip")).unwrap(), inner);
+}
+
+#[test]
+fn big_zips_behind_a_program_list_their_files() {
+    // 70,000 entries need the zip64 directory, whose stated place is wrong
+    // once a self-extractor is put in front.
+    let s = Scratch::new("zip64-sfx");
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for i in 0..70_000 {
+        w.start_file(format!("{i}.txt"), o).unwrap();
+    }
+    w.write_all(b"last").unwrap();
+    let zip = w.finish().unwrap().into_inner();
+    let mut bytes = b"MZ".to_vec();
+    bytes.resize(5000, 0x90);
+    bytes.extend(&zip);
+    for (name, data) in [("plain.zip", &zip), ("sfx.exe", &bytes)] {
+        fs::write(s.p(name), data).unwrap();
+        let mut r = formats::open(&s.p(name), &OpenOptions::default()).unwrap();
+        assert_eq!(r.info().entries.len(), 70_000, "{name}");
+        let got = formats::read_entry(r.as_mut(), 69_999, None, &s.0, 100).unwrap();
+        assert_eq!(got, b"last", "{name}");
+    }
+}
+
+#[test]
+fn a_converted_archive_may_use_the_drive_of_its_target() {
+    let s = Scratch::new("workdir");
+    let near = s.p("x.7z");
+    let normal = crate::sys::work_dir_for("t", 10, &near);
+    assert!(normal.starts_with(crate::sys::temp_root()));
+    let _ = fs::remove_dir(&normal);
+    // More than any drive has: falls back to the temp folder, and extraction
+    // then reports the missing space.
+    let huge = crate::sys::work_dir_for("t", u64::MAX, &near);
+    assert!(huge.starts_with(crate::sys::temp_root()));
+    let _ = fs::remove_dir(&huge);
+}
+
+#[test]
+fn removing_next_to_non_latin_names_works_in_every_format() {
+    let s = Scratch::new("remove-rtl");
+    let dir = s.p("d");
+    fs::create_dir_all(&dir).unwrap();
+    for n in ["ab.txt", "a", "وێنەی هەولێر.txt", "日本語のファイル.txt"] {
+        fs::write(dir.join(n), n).unwrap();
+    }
+    for f in [Format::Zip, Format::SevenZ, Format::TarGz] {
+        let target = s.p(&format!("r.{}", f.extension()));
+        make(&target, std::slice::from_ref(&dir), &opts(f));
+        // Lengths that end inside a letter of the other names.
+        for gone in ["d/a", "d/ab.txt", "d/وێنەی هەولێر.txt"] {
+            crate::update::rewrite(&target, &[], None, &[gone.into()], &opts(f), None, &TestPrompt::new(), &Control::new()).unwrap();
+        }
+        let r = formats::open(&target, &OpenOptions::default()).unwrap();
+        let left: Vec<&str> = r.info().entries.iter().filter(|e| !e.is_dir()).map(|e| e.path.as_str()).collect();
+        assert_eq!(left, ["d/日本語のファイル.txt"], "{f}");
+    }
+}

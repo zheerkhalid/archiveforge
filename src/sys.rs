@@ -146,6 +146,25 @@ pub fn work_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// A working folder for unpacking `need` bytes: under [`temp_root`] when
+/// that drive has room, otherwise next to `near` (a small system drive must
+/// not stop an archive on a big one from being converted).
+pub fn work_dir_for(tag: &str, need: u64, near: &Path) -> std::path::PathBuf {
+    let free = |p: &Path| crate::extract::free_space(p).unwrap_or(u64::MAX);
+    let parent = std::path::absolute(near).ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let need = need.saturating_add(need / 20).saturating_add(64 * 1024 * 1024);
+    match parent {
+        Some(dir) if free(&temp_root()) < need && free(&dir) >= need => {
+            let work = dir.join(format!(".archiveforge-{tag}-{}-{}.tmp", std::process::id(), crate::util::now_unix()));
+            match std::fs::create_dir(&work) {
+                Ok(()) => work,
+                Err(_) => work_dir(tag),
+            }
+        }
+        _ => work_dir(tag),
+    }
+}
+
 /// Removes temporary folders left by earlier runs that ended abruptly: those
 /// of a copy of the program that is no longer running (they can hold
 /// decrypted files that were opened from a protected archive), and anything

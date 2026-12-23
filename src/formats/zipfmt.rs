@@ -80,10 +80,17 @@ impl ZipReader {
         }
         info.comment = decode_name(&eocd.comment, false, cp);
 
+        let last: std::collections::HashMap<&[u8], usize> =
+            dir.iter().enumerate().map(|(i, e)| (e.name.as_slice(), i)).collect();
         let mut index = Vec::with_capacity(dir.len());
         for (i, cd) in dir.iter().enumerate() {
             info.entries.push(entry_of(i, cd, cp));
-            index.push(archive.index_for_name_raw(&cd.name));
+            // The `zip` crate keeps the last of several entries with one name:
+            // an earlier one is only readable when it is the same file.
+            index.push(archive.index_for_name_raw(&cd.name).filter(|_| match last.get(cd.name.as_slice()) {
+                Some(&l) => l == i || (dir[l].crc == cd.crc && dir[l].size == cd.size),
+                None => true,
+            }));
         }
         if archive.len() < dir.len() {
             info.warnings.push(
@@ -105,6 +112,15 @@ impl ZipReader {
             order,
         })
     }
+}
+
+/// The names as ArchiveForge shows them, by the bytes stored in the zip.
+pub fn shown_names(path: &Path, cp: Option<u32>) -> ArcResult<std::collections::HashMap<Vec<u8>, String>> {
+    let mut f = std::fs::File::open(path)?;
+    let dir = zipcd::read_directory(&mut f)?.map(|d| d.1).unwrap_or_default();
+    let legacy = dir.iter().filter(|e| !e.is_utf8() && e.unicode_path().is_none()).map(|e| e.name.as_slice());
+    let cp = cp.unwrap_or_else(|| codepage::detect(legacy));
+    Ok(dir.iter().enumerate().map(|(i, e)| (e.name.clone(), entry_of(i, e, cp).path)).collect())
 }
 
 fn decode_name(raw: &[u8], utf8: bool, cp: u32) -> String {
@@ -176,21 +192,24 @@ impl Reader for ZipReader {
                 }
                 continue;
             }
-            let Some(idx) = self.index[i] else {
-                continue;
-            };
-            let flow = if entry.encrypted {
-                let Some(pw) = password else {
-                    return Err(ArcError::NeedPassword);
+            // One item that cannot be read (an unknown method, a damaged
+            // header, another password) does not stop the others.
+            let flow = if let Some(idx) = self.index[i] {
+                let opened = if entry.encrypted {
+                    let Some(pw) = password else {
+                        return Err(ArcError::NeedPassword);
+                    };
+                    self.archive.by_index_decrypt(idx, pw.as_bytes())
+                } else {
+                    self.archive.by_index(idx)
                 };
-                let mut file = self
-                    .archive
-                    .by_index_decrypt(idx, pw.as_bytes())
-                    .map_err(map_zip_err)?;
-                f(&entry, Data::Stream(&mut file))?
+                match opened {
+                    Ok(mut file) => f(&entry, Data::Stream(&mut file))?,
+                    Err(e) => f(&entry, Data::Failed(map_zip_err(e)))?,
+                }
             } else {
-                let mut file = self.archive.by_index(idx).map_err(map_zip_err)?;
-                f(&entry, Data::Stream(&mut file))?
+                let why = "another item in the archive has the same name; only the last one can be read";
+                f(&entry, Data::Failed(ArcError::Other(why.into())))?
             };
             if flow == Flow::Stop {
                 return Ok(());

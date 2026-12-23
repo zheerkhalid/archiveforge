@@ -82,7 +82,7 @@ pub enum Solid {
 
 impl Default for Solid {
     fn default() -> Solid {
-        Solid::Block(256 * 1024 * 1024)
+        Solid::Block(64 * 1024 * 1024)
     }
 }
 
@@ -111,6 +111,9 @@ pub struct CreateOptions {
     pub keep_dates: bool,
     /// Leave out hidden and system files.
     pub skip_hidden: bool,
+    /// Changing an archive: read its legacy names in this code page.
+    #[serde(skip)]
+    pub names_codepage: Option<u32>,
 }
 
 impl Default for CreateOptions {
@@ -129,6 +132,7 @@ impl Default for CreateOptions {
             sfx: false,
             keep_dates: true,
             skip_hidden: false,
+            names_codepage: None,
         }
     }
 }
@@ -236,17 +240,42 @@ fn item_for(disk: &Path, name: String, meta: &fs::Metadata) -> Item {
     }
 }
 
+/// What an input is called in the archive: its name, or the letter of a
+/// whole drive (`D:\` has no name, and "D:" could never be extracted).
+fn input_name(input: &Path) -> String {
+    let full = std::path::absolute(input).unwrap_or_else(|_| input.to_path_buf());
+    match full.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => {
+            let letters: String = full.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).collect();
+            if letters.is_empty() {
+                "Archive".into()
+            } else {
+                letters
+            }
+        }
+    }
+}
+
 /// Lists what will go into the archive: files and folders given, folders
 /// searched. Links and junctions are not followed (they are left out).
 pub fn plan(inputs: &[PathBuf], opts: &CreateOptions) -> ArcResult<(Vec<Item>, Vec<String>)> {
     let ex = Excludes::new(&opts.excludes)?;
     let mut items = Vec::new();
     let mut skipped = Vec::new();
+    let mut tops = std::collections::HashSet::new();
     for input in inputs {
         let meta = fs::symlink_metadata(input).map_err(|e| {
             ArcError::Other(format!("\"{}\": {}", input.display(), crate::model::io_text(&e)))
         })?;
-        let name = crate::util::file_name(input);
+        // Two inputs from different folders can have the same name; an
+        // archive cannot hold both under it.
+        let name = crate::util::unique_path(Path::new(&input_name(input)), |p| {
+            tops.contains(&p.to_string_lossy().to_lowercase())
+        })
+        .to_string_lossy()
+        .into_owned();
+        tops.insert(name.to_lowercase());
         walk(input, name, &meta, &ex, opts.skip_hidden, &mut items, &mut skipped, 0);
     }
     Ok((items, skipped))
@@ -337,9 +366,9 @@ impl Out {
                 let _ = fs::remove_file(tmp);
             }
             Out::Parts(w) => {
-                if let Ok(v) = w.into_inner() {
-                    v.discard();
-                }
+                // Without writing out what is still buffered (that may be
+                // exactly what failed).
+                w.into_parts().0.discard();
             }
         }
     }
@@ -379,21 +408,19 @@ pub fn temp_name(target: &Path) -> PathBuf {
 
 /// Moves `from` over `to`, keeping the old `to` until the move succeeded.
 pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    if to.exists() {
-        let mut bak = to.as_os_str().to_os_string();
-        bak.push(".afold");
-        let bak = PathBuf::from(bak);
-        let _ = fs::remove_file(&bak);
-        fs::rename(to, &bak)?;
-        if let Err(e) = fs::rename(from, to) {
-            let _ = fs::rename(&bak, to);
-            return Err(e);
-        }
-        let _ = fs::remove_file(&bak);
-        Ok(())
-    } else {
-        fs::rename(from, to)
+    // Windows swaps the two in one step, but not over a read-only file.
+    let before = fs::metadata(to).map(|m| m.permissions()).ok().filter(|p| p.readonly());
+    if let Some(p) = &before {
+        let mut p = p.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        let _ = fs::set_permissions(to, p);
     }
+    fs::rename(from, to).inspect_err(|_| {
+        if let Some(p) = before {
+            let _ = fs::set_permissions(to, p);
+        }
+    })
 }
 
 /// A reader that reports progress and stops when cancelled.
@@ -416,6 +443,29 @@ impl<R: Read> Read for Progress<R> {
         self.ctl.check()?;
         let n = self.inner.read(buf)?;
         self.ctl.add_done(n as u64);
+        Ok(n)
+    }
+}
+
+/// Exactly as many bytes as a tar header announced, even when the file (a
+/// log in use) grows meanwhile: one byte more would shift and so destroy
+/// everything after it in the archive.
+struct Exactly<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Exactly<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (buf.len() as u64).min(self.left) as usize;
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::other("a file became shorter while it was being packed; try again"));
+        }
+        self.left -= n as u64;
         Ok(n)
     }
 }
@@ -447,6 +497,26 @@ pub struct Created {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub skipped: Vec<String>,
+    /// How many of `skipped` are files that could not be read.
+    pub unreadable: usize,
+}
+
+/// Sorts out the files that cannot be read (locked by another program, no
+/// permission): they are left out and reported, the rest is still packed.
+pub fn readable(items: &[Item], ctl: &Control) -> ArcResult<(Vec<Item>, Vec<String>)> {
+    let mut good = Vec::with_capacity(items.len());
+    let mut skipped = Vec::new();
+    for i in items {
+        ctl.check()?;
+        match if i.is_dir { Ok(()) } else { File::open(&i.disk).map(|_| ()) } {
+            Ok(()) => good.push(i.clone()),
+            Err(e) => skipped.push(format!("{} ({})", i.name, crate::model::io_text(&e))),
+        }
+    }
+    if !skipped.is_empty() && good.iter().all(|i| i.is_dir) {
+        return Err(ArcError::Other(format!("Nothing could be read: {}", skipped[0])));
+    }
+    Ok((good, skipped))
 }
 
 /// Creates `target` from planned items.
@@ -486,8 +556,6 @@ pub fn create(target: &Path, items: &[Item], opts: &CreateOptions, ctl: &Control
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    ctl.set_total(total);
     // The archive itself must never end up inside itself.
     let target_abs = fs::canonicalize(target.parent().unwrap_or(Path::new("."))).ok();
     let items: Vec<Item> = items
@@ -495,6 +563,7 @@ pub fn create(target: &Path, items: &[Item], opts: &CreateOptions, ctl: &Control
         .filter(|i| {
             let same = target_abs
                 .as_ref()
+                .filter(|_| i.disk.file_name() == target.file_name())
                 .map(|t| i.disk.parent().and_then(|p| fs::canonicalize(p).ok()).as_ref() == Some(t)
                     && i.disk.file_name() == target.file_name())
                 .unwrap_or(false);
@@ -502,6 +571,9 @@ pub fn create(target: &Path, items: &[Item], opts: &CreateOptions, ctl: &Control
         })
         .cloned()
         .collect();
+    let (items, skipped) = readable(&items, ctl)?;
+    let total: u64 = items.iter().map(|i| i.size).sum();
+    ctl.set_total(total);
 
     let archive_target = if opts.sfx {
         temp_name(&target.with_extension(opts.format.extension()))
@@ -532,7 +604,8 @@ pub fn create(target: &Path, items: &[Item], opts: &CreateOptions, ctl: &Control
         items: items.len(),
         bytes_in: total,
         bytes_out,
-        skipped: Vec::new(),
+        unreadable: skipped.len(),
+        skipped,
     })
 }
 
@@ -571,7 +644,7 @@ fn zip_options(opts: &CreateOptions, item: &Item) -> zip::write::SimpleFileOptio
     let mut o = zip::write::SimpleFileOptions::default()
         .compression_method(method)
         .compression_level(level)
-        .large_file(item.size >= 0xFFFF_0000);
+        .large_file(item.size >= 0xF000_0000);
     if opts.keep_dates {
         o = o.last_modified_time(zip_time(item.modified));
     }
@@ -938,7 +1011,10 @@ fn write_tar(out: &mut Out, items: &[Item], opts: &CreateOptions, ctl: &Control)
         } else {
             h.set_size(meta.len());
             h.set_mode(if meta.permissions().readonly() { 0o444 } else { 0o644 });
-            let r = Progress::new(File::open(&it.disk)?, ctl);
+            let r = Exactly {
+                inner: Progress::new(File::open(&it.disk)?, ctl),
+                left: meta.len(),
+            };
             b.append_data(&mut h, &it.name, r)?;
             ctl.file_done();
         }
@@ -962,17 +1038,18 @@ fn write_single(out: &mut Out, items: &[Item], opts: &CreateOptions, ctl: &Contr
 /// The usual archive name for some inputs: one item gives its own name, several
 /// the name of their folder.
 pub fn suggest_name(inputs: &[PathBuf], format: Format) -> PathBuf {
+    // Next to the first item; for a whole drive, on that drive.
     let dir = inputs
         .first()
-        .and_then(|p| p.parent())
+        .map(|p| p.parent().unwrap_or(p))
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let base = if inputs.len() == 1 {
         let p = &inputs[0];
         if p.is_dir() || format.single_stream() {
-            crate::util::file_name(p)
+            input_name(p)
         } else {
-            let n = crate::util::file_name(p);
+            let n = input_name(p);
             crate::util::split_ext(&n).0.to_string()
         }
     } else {

@@ -4,7 +4,7 @@
 //! These are streams: listing reads the whole archive once, and extracting
 //! reads it again from the start.
 
-use super::{Data, Detected, Flow, Reader, Visitor};
+use super::{Data, Detected, Flow, OpenOptions, Reader, Visitor};
 use crate::codepage;
 use crate::model::{normalize_path, ArcError, ArcResult, ArchiveInfo, Entry, EntryKind, Format};
 use crate::multivol::MultiFile;
@@ -108,7 +108,7 @@ struct RawEntry {
 }
 
 impl TarReader {
-    pub fn open(path: &Path, d: &Detected) -> ArcResult<TarReader> {
+    pub fn open(path: &Path, d: &Detected, opts: &OpenOptions) -> ArcResult<TarReader> {
         let mut info = ArchiveInfo {
             path: path.to_path_buf(),
             format: Some(d.format),
@@ -141,7 +141,7 @@ impl TarReader {
             .filter(|r| std::str::from_utf8(&r.name).is_err())
             .map(|r| r.name.as_slice())
             .collect();
-        let cp = codepage::detect(legacy.iter().copied());
+        let cp = opts.codepage.unwrap_or_else(|| codepage::detect(legacy.iter().copied()));
         if !legacy.is_empty() {
             info.codepage = Some(cp);
         }

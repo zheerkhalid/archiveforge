@@ -103,10 +103,7 @@ impl Vault {
     }
 
     pub fn load(dir: &Path) -> Vault {
-        std::fs::read_to_string(Self::file(dir))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        crate::util::load_json(&Self::file(dir))
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {

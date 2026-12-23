@@ -14,6 +14,7 @@ use crate::repair::{self, RepairReport};
 use crate::safety::Concern;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -103,7 +104,7 @@ impl JobKind {
 pub enum JobResult {
     Extracted(Report),
     Created(Created),
-    Changed,
+    Changed(Created),
     Tested(TestReport),
     Repaired(RepairReport),
     Sums(Vec<Sums>),
@@ -156,10 +157,11 @@ impl JobView {
                 } else {
                     String::new()
                 };
+                let left = left_out(c);
                 let parts = if c.files.len() > 1 { format!(" in {} parts", c.files.len()) } else { String::new() };
-                format!("{} item{} packed into {}{parts}{ratio}", c.items, if c.items == 1 { "" } else { "s" }, crate::util::human_size(c.bytes_out))
+                format!("{} item{} packed into {}{parts}{ratio}{left}", c.items, if c.items == 1 { "" } else { "s" }, crate::util::human_size(c.bytes_out))
             }
-            (JobState::Done, Some(JobResult::Changed)) => "The archive was updated.".into(),
+            (JobState::Done, Some(JobResult::Changed(c))) => format!("The archive was updated{}.", left_out(c)),
             (JobState::Done, Some(JobResult::Tested(t))) => {
                 if t.ok() {
                     format!("No errors: {} files checked ({})", t.files, crate::util::human_size(t.bytes))
@@ -184,9 +186,18 @@ impl JobView {
         match (&self.state, &self.result) {
             (JobState::Failed(_), _) => true,
             (_, Some(JobResult::Tested(t))) => !t.ok(),
+            (_, Some(JobResult::Created(c) | JobResult::Changed(c))) => !c.skipped.is_empty(),
             (_, Some(JobResult::Extracted(r))) => !r.errors.is_empty() || !r.blocked.is_empty(),
             _ => false,
         }
+    }
+}
+
+fn left_out(c: &Created) -> String {
+    if c.skipped.is_empty() {
+        String::new()
+    } else {
+        format!(", {} left out", c.skipped.len())
     }
 }
 
@@ -195,6 +206,8 @@ pub enum Ask {
     Password {
         archive: PathBuf,
         wrong: bool,
+        /// Set (before replying) when the password should be remembered.
+        keep: Arc<AtomicBool>,
         reply: Sender<Option<String>>,
     },
     Collision {
@@ -214,7 +227,8 @@ pub struct AskPrompt {
     wake: Arc<dyn Fn() + Send + Sync>,
     saved: Vec<String>,
     next_saved: Mutex<usize>,
-    typed: std::sync::atomic::AtomicBool,
+    typed: AtomicBool,
+    keep: Arc<AtomicBool>,
     ctl: Control,
 }
 
@@ -225,7 +239,8 @@ impl AskPrompt {
             wake,
             saved,
             next_saved: Mutex::new(0),
-            typed: std::sync::atomic::AtomicBool::new(false),
+            typed: AtomicBool::new(false),
+            keep: Arc::new(AtomicBool::new(false)),
             ctl,
         }
     }
@@ -255,14 +270,19 @@ impl Prompt for AskPrompt {
         // When only saved passwords failed so far, the user has not typed
         // anything wrong yet.
         let tried_saved = !self.saved.is_empty();
-        let wrong = wrong && !(tried_saved && !self.typed.swap(true, std::sync::atomic::Ordering::Relaxed));
+        let wrong = wrong && !(tried_saved && !self.typed.swap(true, Ordering::Relaxed));
         let _ = self.tx.send(Ask::Password {
             archive: archive.to_path_buf(),
             wrong,
+            keep: self.keep.clone(),
             reply: tx,
         });
         (self.wake)();
         self.wait(rx, None)
+    }
+
+    fn keep_password(&self) -> bool {
+        self.keep.load(Ordering::SeqCst)
     }
 
     fn collision(&self, target: &Path, entry: &Entry) -> (Choice, bool) {
@@ -313,7 +333,8 @@ pub struct Queue {
     ask_tx: Sender<Ask>,
     wake: Arc<dyn Fn() + Send + Sync>,
     pub policy: Arc<Mutex<PasswordPolicy>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    /// A worker thread is running (changed only while `pending` is locked).
+    working: Arc<AtomicBool>,
     /// Ids that finished since the window last looked.
     finished: Arc<Mutex<Vec<u64>>>,
 }
@@ -327,7 +348,7 @@ impl Queue {
             ask_tx,
             wake,
             policy: Arc::new(Mutex::new(PasswordPolicy::default())),
-            worker: None,
+            working: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -345,24 +366,37 @@ impl Queue {
             ended: None,
             result: None,
         });
-        self.pending.lock().unwrap().push_back(id);
-        self.ensure_worker();
+        let idle = {
+            let mut p = self.pending.lock().unwrap();
+            p.push_back(id);
+            !self.working.swap(true, Ordering::SeqCst)
+        };
+        if idle {
+            self.start_worker();
+        }
         id
     }
 
-    fn ensure_worker(&mut self) {
-        if self.worker.as_ref().map(|w| !w.is_finished()).unwrap_or(false) {
-            return;
-        }
+    fn start_worker(&mut self) {
+        let working = self.working.clone();
         let slots = self.slots.clone();
         let pending = self.pending.clone();
         let tx = self.ask_tx.clone();
         let wake = self.wake.clone();
         let policy = self.policy.clone();
         let finished = self.finished.clone();
-        self.worker = Some(std::thread::spawn(move || loop {
-            let Some(id) = pending.lock().unwrap().pop_front() else {
-                return;
+        std::thread::spawn(move || loop {
+            let id = {
+                let mut p = pending.lock().unwrap();
+                match p.pop_front() {
+                    Some(id) => id,
+                    None => {
+                        // Under the same lock as `push`, so a job added now
+                        // starts a new worker instead of waiting for ever.
+                        working.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
             };
             let (kind, ctl) = {
                 let mut s = slots.lock().unwrap();
@@ -384,7 +418,10 @@ impl Queue {
                 Vec::new()
             };
             let prompt = AskPrompt::new(tx.clone(), wake.clone(), saved, ctl.clone());
-            let outcome = run(&kind, &prompt, &ctl, &pol);
+            // A bug in one job must not leave it "running" for ever and
+            // block the ones behind it.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&kind, &prompt, &ctl, &pol)))
+                .unwrap_or_else(|_| Err(ArcError::Other("The job stopped because of an internal error.".into())));
             {
                 let mut s = slots.lock().unwrap();
                 if let Some(slot) = s.iter_mut().find(|x| x.id == id) {
@@ -401,7 +438,7 @@ impl Queue {
             }
             finished.lock().unwrap().push(id);
             wake();
-        }));
+        });
     }
 
     pub fn control(&self, id: u64) -> Option<Control> {
@@ -422,6 +459,14 @@ impl Queue {
     pub fn set_paused(&self, id: u64, paused: bool) {
         if let Some(c) = self.control(id) {
             c.set_paused(paused);
+        }
+    }
+
+    /// Stops everything (the window is closing).
+    pub fn cancel_all(&self) {
+        let ids: Vec<u64> = self.slots.lock().unwrap().iter().filter(|s| !s.state.finished()).map(|s| s.id).collect();
+        for id in ids {
+            self.cancel(id);
         }
     }
 
@@ -469,15 +514,16 @@ impl Queue {
     }
 }
 
-fn remember(pol: &PasswordPolicy, password: &Option<String>, archive: &Path) {
-    if !pol.remember {
+/// After a password worked: saves it when the user ticked "Remember", and
+/// counts the use of one that is saved already.
+pub fn remember(pol: &PasswordPolicy, keep: bool, password: &Option<String>, archive: &Path) {
+    let Some(pw) = password else { return };
+    if !(pol.remember && keep) && !pol.try_saved {
         return;
     }
-    if let Some(pw) = password {
-        let mut v = Vault::load(&pol.dir);
-        if v.remember(pw, &crate::util::file_name(archive)).is_ok() {
-            let _ = v.save(&pol.dir);
-        }
+    let mut v = Vault::load(&pol.dir);
+    if ((pol.remember && keep) || v.contains(pw)) && v.remember(pw, &crate::util::file_name(archive)).is_ok() {
+        let _ = v.save(&pol.dir);
     }
 }
 
@@ -485,13 +531,13 @@ fn remember(pol: &PasswordPolicy, password: &Option<String>, archive: &Path) {
 pub fn run(kind: &JobKind, prompt: &dyn Prompt, ctl: &Control, pol: &PasswordPolicy) -> Result<JobResult, ArcError> {
     match kind {
         JobKind::Extract { archive, opts, delete_after, open_after } => {
-            let mut reader = open_with_password(archive, opts.password.clone(), prompt)?;
+            let mut reader = open_archive(archive, opts.password.clone(), opts.codepage, prompt)?;
             let mut o = opts.clone();
             if o.password.is_none() {
                 o.password = reader.1.clone();
             }
             let rep = extract::extract(reader.0.as_mut(), &o, prompt, ctl)?;
-            remember(pol, &rep.password, archive);
+            remember(pol, prompt.keep_password(), &rep.password, archive);
             let volumes = reader.0.info().volumes.clone();
             drop(reader);
             if *delete_after && extract::complete(&rep, &o) {
@@ -508,7 +554,7 @@ pub fn run(kind: &JobKind, prompt: &dyn Prompt, ctl: &Control, pol: &PasswordPol
                 return Err(ArcError::Other("Nothing to pack (everything was excluded).".into()));
             }
             let mut made = create::create(target, &items, opts, ctl)?;
-            made.skipped = skipped;
+            made.skipped.extend(skipped);
             if *email {
                 if let Err(e) = crate::shell::email_file(&made.files[0]) {
                     let _ = crate::sys::show_in_explorer(&made.files[0]);
@@ -518,19 +564,31 @@ pub fn run(kind: &JobKind, prompt: &dyn Prompt, ctl: &Control, pol: &PasswordPol
             Ok(JobResult::Created(made))
         }
         JobKind::Change { archive, inputs, base, remove, opts, password } => {
-            let (items, _) = create::plan(inputs, opts)?;
-            let pw = match password {
-                Some(p) => Some(p.clone()),
-                None => open_with_password(archive, None, prompt)?.1,
-            };
-            crate::update::rewrite(archive, &items, base.as_deref(), remove, opts, pw, prompt, ctl)?;
-            Ok(JobResult::Changed)
+            let (items, skipped) = create::plan(inputs, opts)?;
+            if items.is_empty() && remove.is_empty() {
+                return Err(ArcError::Other("Nothing to add (everything was excluded).".into()));
+            }
+            let (mut reader, mut pw) = open_archive(archive, password.clone(), opts.names_codepage, prompt)?;
+            // What is added to a protected zip must be protected too: ask
+            // for (and check) its password first.
+            let info = reader.info();
+            if info.format == Some(crate::model::Format::Zip) && info.any_encrypted() && !items.is_empty() && opts.password.is_none() {
+                let ids: Vec<usize> = info.entries.iter().map(|e| e.id).collect();
+                let scratch = crate::sys::work_dir("check");
+                let checked = extract::settle_password(reader.as_mut(), &ids, pw, prompt, &scratch);
+                let _ = std::fs::remove_dir_all(&scratch);
+                pw = checked?;
+            }
+            drop(reader);
+            let mut made = crate::update::rewrite(archive, &items, base.as_deref(), remove, opts, pw, prompt, ctl)?;
+            made.skipped.extend(skipped);
+            Ok(JobResult::Changed(made))
         }
         JobKind::Test { archive, password } => {
             let mut reader = open_with_password(archive, password.clone(), prompt)?;
             let pw = password.clone().or(reader.1.clone());
             let rep = extract::test(reader.0.as_mut(), pw, prompt, ctl)?;
-            remember(pol, &rep.password, archive);
+            remember(pol, prompt.keep_password(), &rep.password, archive);
             Ok(JobResult::Tested(rep))
         }
         JobKind::Convert { src, target, opts, password, delete_after } => {
@@ -568,10 +626,21 @@ pub fn open_with_password(
     given: Option<String>,
     prompt: &dyn Prompt,
 ) -> Result<(Box<dyn formats::Reader>, Option<String>), ArcError> {
+    open_archive(archive, given, None, prompt)
+}
+
+/// [`open_with_password`] with a code page for legacy names.
+pub fn open_archive(
+    archive: &Path,
+    given: Option<String>,
+    codepage: Option<u32>,
+    prompt: &dyn Prompt,
+) -> Result<(Box<dyn formats::Reader>, Option<String>), ArcError> {
     let mut pw = given;
     let mut wrong = false;
-    for _ in 0..50 {
-        match formats::open(archive, &OpenOptions { password: pw.clone(), codepage: None }) {
+    // More tries than anyone types, so all saved passwords get their turn.
+    for _ in 0..1000 {
+        match formats::open(archive, &OpenOptions { password: pw.clone(), codepage }) {
             Ok(r) => return Ok((r, pw)),
             Err(ArcError::NeedPassword) | Err(ArcError::WrongPassword) => {
                 if pw.is_some() {

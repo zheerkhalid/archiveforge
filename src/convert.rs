@@ -24,11 +24,15 @@ pub fn convert(
     prompt: &dyn Prompt,
     ctl: &Control,
 ) -> ArcResult<Created> {
-    if src == target {
+    let same = |a: &Path, b: &Path| match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if same(src, target) {
         return Err(ArcError::Other("The converted archive needs a different name.".into()));
     }
     let mut reader = formats::open(src, &OpenOptions { password: password.clone(), codepage: None })?;
-    let work = crate::sys::work_dir("convert");
+    let work = crate::sys::work_dir_for("convert", reader.info().total_size(), target);
     let result = (|| -> ArcResult<Created> {
         fs::create_dir_all(&work)?;
         let mut xo = ExtractOptions::new(&work);
@@ -66,7 +70,7 @@ pub fn convert(
         children.sort();
         let mut o = opts.clone();
         o.excludes.clear();
-        let (items, _) = create::plan(&children, &o)?;
+        let (items, left_out) = create::plan(&children, &o)?;
         if items.is_empty() {
             return Err(ArcError::Other("The archive is empty; nothing to convert.".into()));
         }
@@ -97,7 +101,8 @@ pub fn convert(
             r?
         };
         // Everything that did not make it into the new archive.
-        made.skipped = rep.blocked.iter().map(|(p, why)| format!("{p}: {why}")).collect();
+        made.skipped.extend(left_out);
+        made.skipped.extend(rep.blocked.iter().map(|(p, why)| format!("{p}: {why}")));
         made.skipped.extend(rep.errors.iter().map(|(p, why)| format!("{p}: {why}")));
         made.skipped.extend(rep.links.iter().map(|p| format!("{p}: links are not carried over")));
         Ok(made)

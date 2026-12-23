@@ -12,8 +12,10 @@ use crate::safety::Concern;
 use crate::settings::Settings;
 use crate::util::{human_size, local_date_text};
 use eframe::egui::{self, vec2, RichText, Sense, Ui};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 pub enum AskState {
     Password {
@@ -23,6 +25,8 @@ pub enum AskState {
         text: String,
         show: bool,
         remember: bool,
+        /// Tells the job to save the password once it has worked.
+        keep: Arc<AtomicBool>,
     },
     Collision {
         target: PathBuf,
@@ -45,6 +49,7 @@ impl AskState {
             text: String::new(),
             show: false,
             remember: false,
+            keep: Arc::default(),
         }
     }
     pub fn collision(target: PathBuf, entry: Entry, reply: Sender<(Choice, bool)>) -> AskState {
@@ -52,7 +57,7 @@ impl AskState {
             target,
             entry,
             reply,
-            all: true,
+            all: false,
         }
     }
 }
@@ -60,7 +65,15 @@ impl AskState {
 impl From<Ask> for AskState {
     fn from(a: Ask) -> AskState {
         match a {
-            Ask::Password { archive, wrong, reply } => AskState::password(archive, wrong, reply),
+            Ask::Password { archive, wrong, keep, reply } => {
+                let mut a = AskState::password(archive, wrong, reply);
+                if let AskState::Password { keep: k, remember, .. } = &mut a {
+                    // Still ticked when the password is asked for again.
+                    *remember = keep.load(Ordering::SeqCst);
+                    *k = keep;
+                }
+                a
+            }
             Ask::Collision { target, entry, reply } => AskState::collision(target, entry, reply),
             Ask::Risks { concerns, reply } => AskState::Risks { concerns, reply },
         }
@@ -80,6 +93,7 @@ pub struct ExtractDlg {
     pub only: Option<Vec<usize>>,
     pub base: Option<String>,
     pub password: Option<String>,
+    pub codepage: Option<u32>,
 }
 
 impl ExtractDlg {
@@ -98,6 +112,7 @@ impl ExtractDlg {
             only: None,
             base: None,
             password: None,
+            codepage: None,
         }
     }
 }
@@ -108,6 +123,37 @@ pub struct AddDlg {
     pub base: String,
     pub paths: Vec<PathBuf>,
     pub password: Option<String>,
+    pub codepage: Option<u32>,
+}
+
+/// The archive to create is there already.
+pub struct ExistsDlg {
+    pub target: PathBuf,
+    pub inputs: Vec<PathBuf>,
+    pub opts: CreateOptions,
+    pub email: bool,
+}
+
+impl ExistsDlg {
+    /// Whether creating `target` would meet an archive that exists.
+    pub fn in_the_way(target: &Path, split: bool) -> bool {
+        target.exists() || (split && crate::multivol::VolumeWriter::part_path(target, 1).exists())
+    }
+
+    fn can_add(&self) -> bool {
+        self.target.is_file() && self.opts.split.is_none() && !self.opts.sfx && crate::update::can_update(self.opts.format)
+    }
+
+    /// `backup.tar.gz` -> `backup (2).tar.gz`.
+    pub fn free_name(&self) -> PathBuf {
+        let name = crate::util::file_name(&self.target);
+        let stem = super::pages::strip_archive_ext(&name).unwrap_or_else(|| name.clone());
+        let ext = &name[stem.len()..];
+        (2..)
+            .map(|n| self.target.with_file_name(format!("{stem} ({n}){ext}")))
+            .find(|p| !Self::in_the_way(p, self.opts.split.is_some()))
+            .unwrap_or_else(|| self.target.clone())
+    }
 }
 
 /// Convert an archive to another format.
@@ -160,11 +206,10 @@ impl App {
         let Some(ask) = &mut self.ask else { return };
         let p = pal_ctx(ctx);
         let mut done = false;
-        let mut remember: Option<(String, PathBuf)> = None;
         let demo = self.demo;
         let offer_remember = self.settings.remember_passwords || demo;
         match ask {
-            AskState::Password { archive, wrong, reply, text, show, remember: keep } => {
+            AskState::Password { archive, wrong, reply, text, show, remember, keep } => {
                 let name = crate::util::file_name(archive);
                 let mut answer: Option<Option<String>> = None;
                 let m = egui::Modal::new(egui::Id::new("ask-password")).frame(widgets::modal_frame(&p)).show(ctx, |ui| {
@@ -199,7 +244,7 @@ impl App {
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(4.0);
                     if offer_remember {
-                        widgets::checkbox(ui, keep, "Remember this password (encrypted for your Windows account)");
+                        widgets::checkbox(ui, remember, "Remember this password (encrypted for your Windows account)");
                     }
                     ui.add_space(12.0);
                     widgets::button_row(ui, |ui| {
@@ -215,11 +260,7 @@ impl App {
                     answer = Some(None);
                 }
                 if let Some(a) = answer {
-                    if *keep {
-                        if let Some(pw) = &a {
-                            remember = Some((pw.clone(), archive.clone()));
-                        }
-                    }
+                    keep.store(*remember && a.is_some(), Ordering::SeqCst);
                     let _ = reply.send(a);
                     done = true;
                 }
@@ -299,9 +340,6 @@ impl App {
         }
         if done {
             self.ask = None;
-        }
-        if let Some((pw, archive)) = remember {
-            self.remember_password(&pw, &archive);
         }
     }
 
@@ -405,6 +443,7 @@ impl App {
                 o.only = d.only.clone();
                 o.base = d.base.clone();
                 o.password = d.password.clone();
+                o.codepage = d.codepage;
                 self.push_job(JobKind::Extract {
                     archive: a.clone(),
                     opts: o,
@@ -412,6 +451,107 @@ impl App {
                     open_after: d.open_after,
                 });
             }
+        }
+    }
+
+    /// "This archive already exists": add to it, replace it or keep both.
+    pub(super) fn exists_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = &self.exists_dlg else { return };
+        let p = pal_ctx(ctx);
+        let mut choice: Option<&str> = None;
+        let can_add = d.can_add();
+        let m = egui::Modal::new(egui::Id::new("exists-dlg")).frame(widgets::modal_frame(&p)).show(ctx, |ui| {
+            ui.set_width(520.0);
+            widgets::dialog_title(ui, "This archive already exists", &crate::util::file_name(&d.target));
+            ui.add_space(6.0);
+            widgets::para(
+                ui,
+                if can_add {
+                    "Add puts the new items into it (items with the same name are replaced, the others stay). Replace makes a new archive in its place."
+                } else {
+                    "Replace makes a new one in its place. The old one is only removed when the new one is complete."
+                },
+            );
+            ui.add_space(12.0);
+            widgets::button_row(ui, |ui| {
+                if can_add && widgets::primary_button(ui, "Add to it", true).clicked() {
+                    choice = Some("add");
+                }
+                if widgets::ghost_button(ui, "Keep both").on_hover_text(crate::util::file_name(&d.free_name())).clicked() {
+                    choice = Some("both");
+                }
+                if widgets::ghost_button(ui, "Replace").clicked() {
+                    choice = Some("replace");
+                }
+                if widgets::ghost_button(ui, "Cancel").clicked() {
+                    choice = Some("cancel");
+                }
+            });
+        });
+        if m.should_close() {
+            choice = Some("cancel");
+        }
+        let Some(choice) = choice else { return };
+        let Some(mut d) = self.exists_dlg.take() else { return };
+        match choice {
+            "add" => {
+                let password = d.opts.password.clone();
+                self.push_created(JobKind::Change {
+                    archive: d.target,
+                    inputs: d.inputs,
+                    base: None,
+                    remove: Vec::new(),
+                    opts: d.opts,
+                    password,
+                });
+            }
+            "both" | "replace" => {
+                if choice == "both" {
+                    d.target = d.free_name();
+                }
+                self.push_created(JobKind::Create { target: d.target, inputs: d.inputs, opts: d.opts, email: d.email });
+            }
+            _ => {}
+        }
+    }
+
+    /// Closing the window while jobs run: ask, then let them clean up.
+    pub(super) fn close_dialog(&mut self, ctx: &egui::Context) {
+        if !self.close_asked {
+            return;
+        }
+        let p = pal_ctx(ctx);
+        let mut choice = None;
+        let stopping = self.closing.is_some();
+        let m = egui::Modal::new(egui::Id::new("close-dlg")).frame(widgets::modal_frame(&p)).show(ctx, |ui| {
+            ui.set_width(460.0);
+            widgets::dialog_title(ui, "Jobs are still running", "");
+            ui.add_space(6.0);
+            widgets::para(ui, "Closing the window stops them. Unfinished archives and files are removed; what was there before stays.");
+            ui.add_space(12.0);
+            if stopping {
+                ui.label(RichText::new("Stopping…").color(p.muted));
+                return;
+            }
+            widgets::button_row(ui, |ui| {
+                if widgets::primary_button(ui, "Keep running", true).clicked() {
+                    choice = Some(false);
+                }
+                if widgets::ghost_button(ui, "Stop and close").clicked() {
+                    choice = Some(true);
+                }
+            });
+        });
+        if m.should_close() && !stopping {
+            choice = Some(false);
+        }
+        match choice {
+            Some(true) => {
+                self.queue.cancel_all();
+                self.closing = Some(std::time::Instant::now());
+            }
+            Some(false) => self.close_asked = false,
+            None => {}
         }
     }
 
@@ -456,6 +596,7 @@ impl App {
                 let d = self.add_dlg.take().unwrap();
                 let opts = CreateOptions {
                     password: None,
+                    names_codepage: d.codepage,
                     ..self.settings.create.clone()
                 };
                 self.push_job(JobKind::Change {

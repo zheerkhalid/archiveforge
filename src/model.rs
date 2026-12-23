@@ -237,18 +237,25 @@ impl Entry {
 }
 
 /// Normalises a stored path: `\` becomes `/`, repeated and trailing
-/// slashes go. Leading slashes and `..` stay so that the safety check sees
+/// slashes and `.` steps (`./docs/a.txt`, as `tar c ./docs` writes) go.
+/// Leading slashes and `..` stay so that the safety check sees
 /// them.
 pub fn normalize_path(raw: &str) -> String {
     let unified = raw.replace('\\', "/");
     let leading = unified.starts_with('/');
-    let parts: Vec<&str> = unified.split('/').filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = unified.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let joined = parts.join("/");
     if leading {
         format!("/{joined}")
     } else {
         joined
     }
+}
+
+/// Adds sizes an archive declares. They can be anything, so the total stops
+/// at the largest number instead of wrapping around to a harmless one.
+pub fn total_of(sizes: impl Iterator<Item = u64>) -> u64 {
+    sizes.fold(0, u64::saturating_add)
 }
 
 /// An opened archive's description.
@@ -277,11 +284,11 @@ pub struct ArchiveInfo {
 
 impl ArchiveInfo {
     pub fn total_size(&self) -> u64 {
-        self.entries.iter().filter_map(|e| e.size).sum()
+        total_of(self.entries.iter().filter_map(|e| e.size))
     }
 
     pub fn total_packed(&self) -> u64 {
-        self.entries.iter().filter_map(|e| e.packed).sum()
+        total_of(self.entries.iter().filter_map(|e| e.packed))
     }
 
     pub fn file_count(&self) -> usize {
@@ -577,6 +584,9 @@ mod tests {
         assert_eq!(normalize_path("a\\b//c/"), "a/b/c");
         assert_eq!(normalize_path("/etc/passwd"), "/etc/passwd");
         assert_eq!(normalize_path("../x"), "../x");
+        assert_eq!(normalize_path("./docs/./a.txt"), "docs/a.txt");
+        assert_eq!(normalize_path("./"), "");
+        assert_eq!(total_of([u64::MAX, 5].into_iter()), u64::MAX);
     }
 
     #[test]

@@ -78,6 +78,11 @@ pub trait Prompt: Sync {
     fn collision(&self, target: &Path, entry: &Entry) -> (Choice, bool);
     /// Agree to go on despite these concerns.
     fn risks(&self, concerns: &[Concern]) -> bool;
+    /// Whether the user asked to keep the password they typed (it is only
+    /// saved once it has opened something).
+    fn keep_password(&self) -> bool {
+        false
+    }
 }
 
 /// A prompt that never asks: no password, skip existing files, refuse risks.
@@ -110,6 +115,8 @@ pub struct ExtractOptions {
     pub limits: Limits,
     /// Copy the archive's "downloaded from the internet" mark to the files.
     pub keep_web_mark: bool,
+    /// Read legacy names in this code page (`None`: detect it).
+    pub codepage: Option<u32>,
     /// Name of the folder for [`FolderMode`] (default: the archive's name).
     pub folder_name: Option<String>,
 }
@@ -126,6 +133,7 @@ impl ExtractOptions {
             base: None,
             limits: Limits::default(),
             keep_web_mark: true,
+            codepage: None,
             folder_name: None,
         }
     }
@@ -261,7 +269,8 @@ pub fn needs_folder(entries: &[Entry], ids: &[usize], base: Option<&str>) -> boo
     for e in entries.iter().filter(|e| ids.contains(&e.id)) {
         if let Some(rel) = relative(&e.path, base) {
             let top = rel.split('/').next().unwrap_or(rel);
-            if !tops.contains(&top) {
+            // "./": the destination itself.
+            if !top.is_empty() && !tops.contains(&top) {
                 tops.push(top);
                 if tops.len() > 1 {
                     return true;
@@ -301,7 +310,7 @@ pub fn web_mark(archive: &Path) -> Option<Vec<u8>> {
     (!data.is_empty() && data.len() < 64 * 1024).then_some(data)
 }
 
-fn write_web_mark(target: &Path, mark: &[u8]) {
+pub fn write_web_mark(target: &Path, mark: &[u8]) {
     let mut s = target.as_os_str().to_os_string();
     s.push(":Zone.Identifier");
     let _ = fs::write(PathBuf::from(s), mark);
@@ -336,6 +345,36 @@ fn file_times(e: &Entry) -> Option<fs::FileTimes> {
         }
     }
     Some(t)
+}
+
+/// The last touches on a finished file while it still has its temporary
+/// name: the "downloaded" mark first (writing it changes the file's date),
+/// then the dates. Read-only is set at the very end, because Windows refuses
+/// both on a read-only file and the mark would silently be missing.
+fn finish_file(tmp: &Path, e: &Entry, keep_dates: bool, mark: Option<&[u8]>) {
+    if let Ok(m) = fs::metadata(tmp) {
+        let mut p = m.permissions();
+        if p.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            let _ = fs::set_permissions(tmp, p);
+        }
+    }
+    if let Some(m) = mark {
+        write_web_mark(tmp, m);
+    }
+    if keep_dates {
+        if let Some(t) = file_times(e) {
+            if let Ok(f) = OpenOptions::new().write(true).open(tmp) {
+                let _ = f.set_times(t);
+            }
+        }
+    }
+}
+
+/// The disk is full: going on would only fail for every other item too.
+fn disk_full(e: &ArcError) -> bool {
+    matches!(e, ArcError::Io(io) if matches!(io.raw_os_error(), Some(39) | Some(112)))
 }
 
 fn set_dir_times(path: &Path, e: &Entry) {
@@ -476,7 +515,7 @@ pub fn settle_password(
     let archive = info.path.clone();
     let mut pw = given;
     let mut wrong = false;
-    for _ in 0..50 {
+    for _ in 0..1000 {
         let candidate = match pw.take() {
             Some(p) => p,
             None => match prompt.password(&archive, wrong) {
@@ -531,37 +570,42 @@ pub fn extract(
     }
     report.concerns = concerns;
 
-    // Where the items go.
-    fs::create_dir_all(&opts.dest)?;
+    // Where the items go. A full path, so long names work and nothing
+    // depends on the current folder.
+    let dest = std::path::absolute(if opts.dest.as_os_str().is_empty() { Path::new(".") } else { &opts.dest })?;
+    fs::create_dir_all(&dest)?;
+    let mut made_root = false;
     let folder_name = opts
         .folder_name
         .clone()
         .map(|n| safety::clean_component(&n))
         .unwrap_or_else(|| archive_stem(&info.path));
     let root = match opts.folder {
-        FolderMode::Never => opts.dest.clone(),
-        FolderMode::Always => safety::make_dirs(&opts.dest, &[folder_name])?,
+        FolderMode::Never => dest.clone(),
+        FolderMode::Always => {
+            made_root = !dest.join(&folder_name).exists();
+            safety::make_dirs(&dest, &[folder_name])?
+        }
         FolderMode::Smart => {
             if needs_folder(&info.entries, &ids, opts.base.as_deref()) {
-                let target = crate::util::unique_path(&opts.dest.join(&folder_name), |p| p.exists());
+                let target = crate::util::unique_path(&dest.join(&folder_name), |p| p.exists());
+                made_root = true;
                 let name = crate::util::file_name(&target);
-                safety::make_dirs(&opts.dest, &[name])?
+                safety::make_dirs(&dest, &[name])?
             } else {
-                opts.dest.clone()
+                dest.clone()
             }
         }
     };
     report.dest = root.clone();
 
     let set: std::collections::HashSet<usize> = ids.iter().copied().collect();
-    let total: u64 = info
-        .entries
-        .iter()
-        .filter(|e| set.contains(&e.id))
-        .filter_map(|e| e.size)
-        .sum();
+    let total = crate::model::total_of(info.entries.iter().filter(|e| set.contains(&e.id)).filter_map(|e| e.size));
     if let Some(free) = free_space(&root) {
         if total > free {
+            if made_root {
+                let _ = fs::remove_dir(&root);
+            }
             return Err(ArcError::Other(format!(
                 "There is not enough free space: the items need {}, the drive has {} free.",
                 crate::util::human_size(total),
@@ -572,12 +616,20 @@ pub fn extract(
     ctl.set_total(total);
 
     // A scratch folder on the same drive, so finished files are only renamed.
-    let scratch = root.join(format!(".archiveforge-{}.tmp", std::process::id()));
+    // Numbered: two jobs may unpack into the same folder.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = root.join(format!(".archiveforge-{}-{n}.tmp", std::process::id()));
     fs::create_dir_all(&scratch)?;
     set_attributes(&scratch, 0x2);
 
     let result = run_extract(reader, opts, prompt, ctl, &info, &ids, &root, &scratch, &mut report);
     let _ = fs::remove_dir_all(&scratch);
+    if result.is_err() && made_root {
+        // A cancelled password question must not leave an empty folder (only
+        // an empty one can be removed this way).
+        let _ = fs::remove_dir(&root);
+    }
     match result {
         Ok(()) => Ok(report),
         Err(ArcError::Io(e)) if e.kind() == io::ErrorKind::InvalidData => {
@@ -613,6 +665,13 @@ fn run_extract(
     let mut policy = opts.collision;
     let mut dirs: Vec<(PathBuf, Entry)> = Vec::new();
     let mut written: HashMap<String, PathBuf> = HashMap::new();
+    // What this run already put on disk: lower-case target -> path in the archive.
+    let mut made: HashMap<String, String> = HashMap::new();
+    let on_disk = |p: &Path| p.to_string_lossy().to_lowercase();
+    let is_tar = info.format.map(Format::is_tar).unwrap_or(false);
+    // The size a .gz records is only a hint: it counts just the last part of
+    // a joined file and wraps at 4 GB.
+    let size_is_hint = info.format.map(Format::single_stream).unwrap_or(false);
     let mut unknown_budget: u64 = 0;
     let mut asked_unknown = false;
     let limits = opts.limits;
@@ -638,6 +697,14 @@ fn run_extract(
                 }
             };
             ctl.set_current(&rel);
+            let data = match data {
+                Data::Failed(ArcError::Cancelled) => return Err(ArcError::Cancelled),
+                Data::Failed(err) => {
+                    report.errors.push((e.path.clone(), err.to_string()));
+                    return Ok(Flow::Continue);
+                }
+                other => other,
+            };
             match e.kind {
                 EntryKind::Symlink => {
                     report.links.push(e.path.clone());
@@ -662,7 +729,19 @@ fn run_extract(
             let mut replace = false;
 
             if fs::symlink_metadata(&target).is_ok() {
+                let earlier = made.get(&on_disk(&target));
                 let choice = match policy {
+                    // The item in the way came from this same archive. A tar
+                    // may hold newer versions of a file after older ones;
+                    // anything else is two names that are the same on Windows
+                    // ("A.txt" and "a.txt"), and both are kept.
+                    _ if earlier.is_some() => {
+                        if is_tar && earlier == Some(&e.path) {
+                            Choice::Overwrite
+                        } else {
+                            Choice::Rename
+                        }
+                    }
                     Collision::Overwrite => Choice::Overwrite,
                     Collision::Rename => Choice::Rename,
                     Collision::Skip => Choice::Skip,
@@ -717,10 +796,12 @@ fn run_extract(
 
             part_n += 1;
             let tmp = scratch.join(format!("{part_n}.part"));
+            let cap = if size_is_hint { None } else { e.size };
             let outcome: io::Result<u64> = match data {
+                Data::Failed(_) => unreachable!("handled above"),
                 Data::File(p) => (|| {
                     let len = fs::metadata(&p)?.len();
-                    if let Some(c) = e.size {
+                    if let Some(c) = cap {
                         if len > c {
                             return Err(crate::model::tagged_io(crate::model::TagKind::Unsafe(
                                 "an item is larger than the archive says".into(),
@@ -740,7 +821,7 @@ fn run_extract(
                             .map(crate::model::normalize_path)
                             .and_then(|t| written.get(&t).cloned());
                         match src {
-                            Some(s) => fs::copy(&s, &tmp),
+                            Some(s) => (|| io::copy(&mut File::open(&s)?, &mut File::create(&tmp)?))(),
                             None => {
                                 report.errors.push((
                                     e.path.clone(),
@@ -753,7 +834,7 @@ fn run_extract(
                         (|| {
                             let mut out = File::create(&tmp)?;
                             let mut budget = |n: u64| -> io::Result<()> {
-                                if e.size.is_none() {
+                                if cap.is_none() {
                                     unknown_budget += n;
                                     if unknown_budget > limits.max_total && !asked_unknown {
                                         asked_unknown = true;
@@ -766,45 +847,33 @@ fn run_extract(
                                 }
                                 Ok(())
                             };
-                            let n = copy_capped(r, &mut out, e.size, ctl, &mut budget)?;
-                            if opts.keep_dates {
-                                if let Some(t) = file_times(e) {
-                                    let _ = out.set_times(t);
-                                }
-                            }
-                            Ok(n)
+                            copy_capped(r, &mut out, cap, ctl, &mut budget)
                         })()
                     }
                 }
             };
             match outcome {
                 Ok(n) => {
-                    if opts.keep_dates && matches!(e.kind, EntryKind::Hardlink) {
-                        if let Some(t) = file_times(e) {
-                            if let Ok(f) = OpenOptions::new().write(true).open(&tmp) {
-                                let _ = f.set_times(t);
-                            }
-                        }
-                    }
+                    finish_file(&tmp, e, opts.keep_dates, mark.as_deref());
                     let moved = if replace {
                         replace_with(&tmp, &target)
                     } else {
                         fs::rename(&tmp, &target)
                     };
                     if let Err(err) = moved {
+                        // Usually the old file is open in another program: say
+                        // so for this one and go on with the others.
                         let _ = fs::remove_file(&tmp);
-                        return Err(err.into());
+                        return place_failed(report, e, err);
                     }
                     if e.attributes != 0 {
                         set_attributes(&target, e.attributes);
                     }
-                    if let Some(m) = &mark {
-                        write_web_mark(&target, m);
-                    }
                     report.files += 1;
                     report.bytes += n;
                     ctl.file_done();
-                    written.insert(rel.clone(), target);
+                    made.insert(on_disk(&target), e.path.clone());
+                    written.insert(e.path.clone(), target);
                     Ok(Flow::Continue)
                 }
                 Err(err) => {
@@ -815,7 +884,7 @@ fn run_extract(
                         | ArcError::Unsafe(_)
                         | ArcError::WrongPassword
                         | ArcError::NeedPassword => Err(a),
-                        other if random_access => {
+                        other if random_access && !disk_full(&other) => {
                             report.errors.push((e.path.clone(), other.to_string()));
                             Ok(Flow::Continue)
                         }
@@ -859,7 +928,7 @@ pub fn test(
 ) -> ArcResult<TestReport> {
     let info = reader.info().clone();
     let ids: Vec<usize> = info.entries.iter().map(|e| e.id).collect();
-    let scratch = crate::sys::temp_root().join(format!("test-{}-{}", std::process::id(), crate::util::now_unix()));
+    let scratch = crate::sys::work_dir("test");
     fs::create_dir_all(&scratch)?;
     let mut rep = TestReport::default();
     let result = run_test(reader, password, prompt, ctl, &info, &ids, &scratch, &mut rep);
@@ -893,6 +962,7 @@ fn run_test(
         info.format,
         Some(Format::Zip) | Some(Format::Cab) | Some(Format::Iso)
     );
+    let size_is_hint = info.format.map(Format::single_stream).unwrap_or(false);
     reader.visit(
         &|e| e.kind == EntryKind::File,
         pw.as_deref(),
@@ -900,6 +970,11 @@ fn run_test(
         &mut |e, data| {
             ctl.set_current(&e.path);
             let outcome: io::Result<(u64, u32)> = match data {
+                Data::Failed(ArcError::Cancelled) => return Err(ArcError::Cancelled),
+                Data::Failed(err) => {
+                    rep.failed.push((e.path.clone(), err.to_string()));
+                    return Ok(Flow::Continue);
+                }
                 Data::Stream(r) => {
                     let mut h = crc32fast::Hasher::new();
                     let mut buf = vec![0u8; 256 * 1024];
@@ -916,14 +991,30 @@ fn run_test(
                     })()
                 }
                 Data::File(p) => {
-                    let d = fs::read(&p);
+                    // Read in pieces: these are the files too big for memory.
+                    let d = (|| {
+                        let mut f = File::open(&p)?;
+                        let mut h = crc32fast::Hasher::new();
+                        let mut buf = vec![0u8; 256 * 1024];
+                        let mut n = 0u64;
+                        loop {
+                            ctl.check()?;
+                            let k = f.read(&mut buf)?;
+                            if k == 0 {
+                                return Ok((n, h.finalize()));
+                            }
+                            h.update(&buf[..k]);
+                            n += k as u64;
+                            ctl.add_done(k as u64);
+                        }
+                    })();
                     let _ = fs::remove_file(&p);
-                    d.map(|d| (d.len() as u64, crc32fast::hash(&d)))
+                    d
                 }
             };
             match outcome {
                 Ok((n, crc)) => {
-                    let size_ok = e.size.map(|s| s == n).unwrap_or(true);
+                    let size_ok = size_is_hint || e.size.map(|s| s == n).unwrap_or(true);
                     let crc_ok = match e.crc {
                         // AES (AE-2) zips store no checksum.
                         Some(c) if e.method.contains("AES") => c == 0 || c == crc,

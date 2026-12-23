@@ -67,10 +67,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        crate::util::load_json(&dir.join("settings.json"))
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
@@ -125,6 +122,10 @@ mod tests {
         let partial = Settings::load(&dir);
         assert_eq!(partial.theme, ThemeChoice::Dark);
         assert!(partial.keep_dates);
+        // A damaged file is kept aside, not lost with the next save.
+        std::fs::write(dir.join("settings.json"), "{\"theme\":\"Da").unwrap();
+        assert_eq!(Settings::load(&dir).theme, ThemeChoice::System);
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.damaged")).unwrap(), "{\"theme\":\"Da");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

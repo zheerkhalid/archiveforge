@@ -170,6 +170,9 @@ pub struct Eocd {
     pub cd_offset: u64,
     pub comment: Vec<u8>,
     pub zip64: bool,
+    /// Where the zip64 record really is (its stated place is wrong when the
+    /// zip sits behind a self-extractor).
+    pub zip64_at: Option<u64>,
 }
 
 /// Finds the end-of-central-directory record (searching the last 64 KB).
@@ -197,6 +200,7 @@ pub fn find_eocd<R: Read + Seek>(r: &mut R) -> std::io::Result<Option<Eocd>> {
                     cd_offset: u32_at(&buf, i + 16) as u64,
                     comment: buf[i + 22..i + 22 + clen].to_vec(),
                     zip64: false,
+                    zip64_at: None,
                 };
                 // Zip64 locator just before.
                 if i >= 20 && u32_at(&buf, i - 20) == SIG_LOCATOR64 {
@@ -206,7 +210,12 @@ pub fn find_eocd<R: Read + Seek>(r: &mut R) -> std::io::Result<Option<Eocd>> {
                     // The record offset is relative to its disk; for a
                     // single file that is the stream itself.
                     if rec_disk == 0 || e.this_disk == 0 {
-                        if let Ok(z) = read_eocd64(r, rec) {
+                        let before = (base + i as u64).saturating_sub(20 + 56);
+                        let found = read_eocd64(r, rec)
+                            .map(|z| (rec, z))
+                            .or_else(|_| read_eocd64(r, before).map(|z| (before, z)));
+                        if let Ok((at, z)) = found {
+                            e.zip64_at = Some(at);
                             e.this_disk = z.0;
                             e.cd_disk = z.1;
                             e.entries = z.2;
@@ -321,11 +330,13 @@ pub fn read_directory<R: Read + Seek>(r: &mut R) -> std::io::Result<Option<(Eocd
     };
     // Self-extractors and other prefixes shift every offset: the directory
     // really ends where the EOCD starts.
-    let (cd_start, shift) = if eocd.zip64 {
-        (eocd.cd_offset, 0)
-    } else {
-        let real = eocd.at.saturating_sub(eocd.cd_size);
-        (real, real.saturating_sub(eocd.cd_offset))
+    let end = if eocd.zip64 { eocd.zip64_at } else { Some(eocd.at) };
+    let (cd_start, shift) = match end {
+        Some(end) => {
+            let real = end.saturating_sub(eocd.cd_size);
+            (real, real.saturating_sub(eocd.cd_offset))
+        }
+        None => (eocd.cd_offset, 0),
     };
     if eocd.cd_size > 512 * 1024 * 1024 {
         return Ok(None);
@@ -335,7 +346,7 @@ pub fn read_directory<R: Read + Seek>(r: &mut R) -> std::io::Result<Option<(Eocd
     r.read_exact(&mut cd)?;
     let mut entries = parse_central(&cd, 10_000_000);
     for e in &mut entries {
-        e.local_offset += shift;
+        e.local_offset = e.local_offset.saturating_add(shift);
     }
     Ok(Some((eocd, entries)))
 }

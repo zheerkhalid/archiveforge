@@ -498,28 +498,33 @@ impl App {
             self.toast(e.to_string(), true);
             return;
         }
-        let target = PathBuf::from(f.target.trim());
-        if target.exists() && opts.split.is_none() && !opts.sfx && crate::update::can_update(opts.format) && !self.demo {
-            // Adding to an existing archive.
-            let kind = JobKind::Change {
-                archive: target,
-                inputs: f.inputs.clone(),
-                base: None,
-                remove: Vec::new(),
-                opts: opts.clone(),
-                password: opts.password.clone(),
-            };
-            self.remember_create_defaults(&opts);
-            self.push_job(kind);
-            return;
+        // A bare name goes next to the first item, not into the folder the
+        // program happens to run in.
+        let mut target = PathBuf::from(f.target.trim());
+        if target.is_relative() {
+            if let Some(dir) = f.inputs.first().and_then(|p| p.parent()) {
+                target = dir.join(target);
+            }
         }
-        let kind = JobKind::Create {
+        let d = super::dialogs::ExistsDlg {
             target,
             inputs: f.inputs.clone(),
-            opts: opts.clone(),
             email: f.email && opts.split.is_none(),
+            opts,
         };
-        self.remember_create_defaults(&opts);
+        if !self.demo && super::dialogs::ExistsDlg::in_the_way(&d.target, d.opts.split.is_some()) {
+            self.exists_dlg = Some(d);
+            return;
+        }
+        self.push_created(JobKind::Create { target: d.target, inputs: d.inputs, opts: d.opts, email: d.email });
+    }
+
+    /// Queues what the Create page made and empties its form.
+    pub(super) fn push_created(&mut self, kind: JobKind) {
+        if let JobKind::Create { opts, .. } | JobKind::Change { opts, .. } = &kind {
+            let opts = opts.clone();
+            self.remember_create_defaults(&opts);
+        }
         self.push_job(kind);
         if !self.demo {
             self.create.inputs.clear();
@@ -668,7 +673,7 @@ impl App {
                 let list: Vec<String> = r.lost.iter().map(|(a, b)| format!("Lost: {a} ({b})")).collect();
                 problem_list(ui, j.id, &list);
             }
-            if let Some(JobResult::Created(c)) = &j.result {
+            if let Some(JobResult::Created(c) | JobResult::Changed(c)) = &j.result {
                 problem_list(ui, j.id, &c.skipped);
             }
             if let Some(JobResult::Sums(s)) = &j.result {
@@ -832,7 +837,7 @@ impl App {
         App::page_header(ui, "Passwords", "Remembered archive passwords, encrypted for your Windows account.", |_| {});
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             widgets::card(ui, |ui| {
-                toggle_row(ui, &mut self.settings.remember_passwords, "Offer to remember passwords", "A \"Remember\" box appears when a password is asked for; passwords that worked are kept.");
+                toggle_row(ui, &mut self.settings.remember_passwords, "Offer to remember passwords", "A \"Remember\" box appears when a password is asked for. When you tick it, the password is kept once it has worked.");
                 ui.add_space(6.0);
                 toggle_row(ui, &mut self.settings.try_saved_passwords, "Try saved passwords first", "Encrypted archives are tried with the saved passwords before you are asked.");
                 ui.add_space(6.0);
@@ -1080,7 +1085,7 @@ fn job_output(j: &JobView) -> Option<PathBuf> {
         Some(JobResult::Extracted(r)) => Some(r.dest.clone()),
         Some(JobResult::Created(c)) => c.files.first().cloned(),
         Some(JobResult::Repaired(r)) => Some(r.output.clone()),
-        Some(JobResult::Changed) => j.kind.archive().map(|p| p.to_path_buf()),
+        Some(JobResult::Changed(_)) => j.kind.archive().map(|p| p.to_path_buf()),
         _ => None,
     }
 }
@@ -1097,7 +1102,7 @@ fn level_name(l: u32) -> &'static str {
 }
 
 /// `C:\x\name.tar.gz` -> `C:\x\name` (for changing the extension).
-fn strip_archive_ext(target: &str) -> Option<String> {
+pub(super) fn strip_archive_ext(target: &str) -> Option<String> {
     let t = target.trim();
     if t.is_empty() {
         return None;

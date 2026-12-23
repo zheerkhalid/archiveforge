@@ -262,7 +262,7 @@ pub fn assess(info: &ArchiveInfo, limits: &Limits, only: Option<&[usize]>) -> Ve
     let only: Option<std::collections::HashSet<usize>> = only.map(|o| o.iter().copied().collect());
     let selected = |id: usize| only.as_ref().map(|o| o.contains(&id)).unwrap_or(true);
     let entries: Vec<_> = info.entries.iter().filter(|e| selected(e.id)).collect();
-    let total: u64 = entries.iter().filter_map(|e| e.size).sum();
+    let total = crate::model::total_of(entries.iter().filter_map(|e| e.size));
     let packed = info.archive_size.max(1);
     let ratio = total as f64 / packed as f64;
     if total > limits.ratio_floor && ratio > limits.max_ratio {

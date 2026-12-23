@@ -3,15 +3,15 @@
 //! Explorer hand-over and notifications).
 
 use super::browse::{Browser, Preview};
-use super::dialogs::{AddDlg, AskState, ConvertDlg, ExtractDlg};
+use super::dialogs::{AddDlg, AskState, ConvertDlg, ExistsDlg, ExtractDlg};
 use super::pages::CreateForm;
 use super::theme::{self, pal, pal_ctx, regular, semibold, Icon};
 use super::{widgets, Options};
 use crate::context_menu::{self, MenuStatus, RealRegistry};
 use crate::create::CreateOptions;
-use crate::extract::{ExtractOptions, FolderMode};
+use crate::extract::{ExtractOptions, FolderMode, Prompt};
 use crate::formats;
-use crate::jobs::{Ask, AskPrompt, JobKind, JobState, JobView, PasswordPolicy, Queue};
+use crate::jobs::{Ask, AskPrompt, JobKind, JobResult, JobState, JobView, PasswordPolicy, Queue};
 use crate::model::{ArchiveInfo, Control, Format};
 use crate::passwords::Vault;
 use crate::settings::{self, Settings, ThemeChoice};
@@ -41,11 +41,17 @@ pub enum Msg {
     /// An archive was read (or could not be).
     Opened {
         path: PathBuf,
+        /// The code page chosen for its names.
+        codepage: Option<u32>,
         result: Result<(ArchiveInfo, Option<String>), String>,
     },
     Preview(usize, Preview),
     /// A file taken out of the archive to open with its program.
-    OpenTemp(Result<PathBuf, String>),
+    /// Also gives the password that worked.
+    OpenTemp {
+        archive: PathBuf,
+        result: Result<(PathBuf, Option<String>), String>,
+    },
     /// Checksums computed on the Tools page.
     Sums(Result<Vec<crate::checksum::Sums>, String>),
 }
@@ -78,6 +84,11 @@ pub struct App {
     pub(super) extract_dlg: Option<ExtractDlg>,
     pub(super) add_dlg: Option<AddDlg>,
     pub(super) convert_dlg: Option<ConvertDlg>,
+    pub(super) exists_dlg: Option<ExistsDlg>,
+    /// The window was asked to close while jobs run.
+    pub(super) close_asked: bool,
+    /// Since when the jobs are being stopped for closing.
+    pub(super) closing: Option<Instant>,
     pub(super) about_open: bool,
     pub(super) sums: Vec<crate::checksum::Sums>,
     pub(super) sums_busy: bool,
@@ -176,6 +187,9 @@ impl App {
             extract_dlg: None,
             add_dlg: None,
             convert_dlg: None,
+            exists_dlg: None,
+            close_asked: false,
+            closing: None,
             about_open: false,
             sums: Vec::new(),
             sums_busy: false,
@@ -206,7 +220,13 @@ impl App {
             app.apply_view(options.view.as_deref().unwrap_or("home"));
         } else {
             for (verb, paths) in options.start {
-                app.handle_verb(&verb, paths);
+                // Explorer starts one copy per selected file: wait for the
+                // others, so "Add to .zip" on forty files makes one archive.
+                if verb == "open" && paths.len() == 1 {
+                    app.handle_verb(&verb, paths);
+                } else {
+                    app.pending.push((verb, paths, Instant::now()));
+                }
             }
         }
         app
@@ -240,6 +260,26 @@ impl App {
                     b.select_path("Project Atlas/docs/ملخص المشروع.txt");
                     let id = b.info.entries.iter().find(|e| e.path.ends_with("ملخص المشروع.txt")).map(|e| e.id).unwrap_or(0);
                     b.preview = Preview::Text(id, demo::preview("ملخص المشروع.txt").unwrap_or_default());
+                }
+            }
+            "names" => {
+                let mut info = demo::archive();
+                info.codepage = Some(1256);
+                self.browser = Some(Browser::new(info, None));
+                self.tab = Tab::Browse;
+            }
+            "exists" | "closing" => {
+                self.apply_view("create");
+                if view == "closing" {
+                    self.close_asked = true;
+                    self.tab = Tab::Queue;
+                } else {
+                    self.exists_dlg = Some(ExistsDlg {
+                        target: PathBuf::from(r"C:\Users\Demo\Documents\Project Atlas.7z"),
+                        inputs: Vec::new(),
+                        opts: CreateOptions { format: Format::SevenZ, ..Default::default() },
+                        email: false,
+                    });
                 }
             }
             "create" => {
@@ -365,6 +405,11 @@ impl App {
 
     /// Opens an archive for browsing (in the background).
     pub(super) fn open_archive(&mut self, path: PathBuf) {
+        self.open_archive_as(path, None, None);
+    }
+
+    /// Opens an archive with a known password and a code page for its names.
+    pub(super) fn open_archive_as(&mut self, path: PathBuf, password: Option<String>, codepage: Option<u32>) {
         if self.demo {
             self.demo_toast();
             return;
@@ -373,12 +418,34 @@ impl App {
         self.opening = Some(path.clone());
         self.tab = Tab::Browse;
         let prompt = AskPrompt::new(self.ask_tx.clone(), self.wake(), self.saved_passwords(), Control::new());
+        let policy = self.queue.policy.lock().unwrap().clone();
         self.spawn(move |send| {
-            let result = crate::jobs::open_with_password(&path, None, &prompt)
+            let result = crate::jobs::open_archive(&path, password, codepage, &prompt)
                 .map(|(r, pw)| (r.info().clone(), pw))
                 .map_err(|e| e.to_string());
-            send(Msg::Opened { path, result });
+            if let Ok((_, pw)) = &result {
+                crate::jobs::remember(&policy, prompt.keep_password(), pw, &path);
+            }
+            send(Msg::Opened { path, codepage, result });
         });
+    }
+
+    /// Reads the saved passwords again (a job may have added one).
+    fn reload_vault(&mut self) {
+        if !self.demo && (self.settings.remember_passwords || self.settings.try_saved_passwords) {
+            self.vault = Vault::load(&settings::app_dir());
+        }
+    }
+
+    /// A password that worked for the archive being browsed: use it for
+    /// previews and dragging too.
+    fn learn_password(&mut self, archive: &Path, password: Option<String>) {
+        let Some(b) = &mut self.browser else { return };
+        if password.is_some() && b.password.is_none() && b.info.path == archive {
+            b.password = password;
+            b.preview = Preview::None;
+            self.request_preview();
+        }
     }
 
     pub(super) fn push_job(&mut self, kind: JobKind) {
@@ -484,21 +551,23 @@ impl App {
     fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Opened { path, result } => {
+                Msg::Opened { path, codepage, result } => {
                     if self.opening.as_deref() == Some(path.as_path()) {
                         self.opening = None;
                     }
                     match result {
                         Ok((info, pw)) => {
-                            if self.settings.remember_passwords {
-                                if let Some(p) = &pw {
-                                    self.remember_password(p, &path);
-                                }
-                            }
+                            self.reload_vault();
                             for w in &info.warnings {
                                 self.toast(w.clone(), false);
                             }
-                            self.browser = Some(Browser::new(info, pw));
+                            let mut b = Browser::new(info, pw);
+                            b.codepage = codepage;
+                            // Read again after a change: stay in the folder.
+                            if let Some(old) = self.browser.as_ref().filter(|o| o.info.path == path) {
+                                b.show_folder(&old.cwd);
+                            }
+                            self.browser = Some(b);
                             self.tab = Tab::Browse;
                         }
                         Err(e) => {
@@ -516,8 +585,10 @@ impl App {
                         }
                     }
                 }
-                Msg::OpenTemp(r) => match r {
-                    Ok(p) => {
+                Msg::OpenTemp { archive, result } => match result {
+                    Ok((p, pw)) => {
+                        self.reload_vault();
+                        self.learn_password(&archive, pw);
                         if let Err(e) = sys::open(&p.to_string_lossy()) {
                             self.toast(e, true);
                         }
@@ -541,18 +612,6 @@ impl App {
         }
     }
 
-    pub(super) fn remember_password(&mut self, password: &str, archive: &Path) {
-        if self.demo {
-            return;
-        }
-        let dir = settings::app_dir();
-        let mut v = Vault::load(&dir);
-        match v.remember(password, &crate::util::file_name(archive)).and_then(|_| v.save(&dir)) {
-            Ok(()) => self.vault = v,
-            Err(e) => self.toast(format!("The password could not be saved: {e}"), true),
-        }
-    }
-
     /// Jobs that ended: notifications when the window is in the background.
     fn finished_jobs(&mut self, ctx: &egui::Context) {
         let ids = self.queue.take_finished();
@@ -562,12 +621,17 @@ impl App {
         // An archive that was changed is shown again.
         let views = self.queue.snapshot();
         let focused = ctx.input(|i| i.focused);
+        self.reload_vault();
         for id in ids {
             let Some(v) = views.iter().find(|v| v.id == id) else { continue };
             if let JobKind::Change { archive, .. } = &v.kind {
-                if self.browser.as_ref().map(|b| b.info.path == *archive).unwrap_or(false) && v.state == JobState::Done {
-                    self.open_archive(archive.clone());
+                let known = self.browser.as_ref().filter(|b| b.info.path == *archive).map(|b| (b.password.clone(), b.codepage));
+                if let (Some((pw, cp)), JobState::Done) = (known, &v.state) {
+                    self.open_archive_as(archive.clone(), pw, cp);
                 }
+            }
+            if let (JobKind::Extract { archive, .. }, Some(JobResult::Extracted(r))) = (&v.kind, &v.result) {
+                self.learn_password(archive, r.password.clone());
             }
             if v.state == JobState::Cancelled {
                 continue;
@@ -648,6 +712,8 @@ impl App {
             || self.extract_dlg.is_some()
             || self.add_dlg.is_some()
             || self.convert_dlg.is_some()
+            || self.exists_dlg.is_some()
+            || self.close_asked
             || self.about_open
     }
 
@@ -891,6 +957,8 @@ impl App {
                 self.add_dlg = None;
             } else if self.convert_dlg.is_some() {
                 self.convert_dlg = None;
+            } else if self.exists_dlg.is_some() {
+                self.exists_dlg = None;
             } else if let Some(b) = &mut self.browser {
                 if self.tab == Tab::Browse && !b.search.is_empty() {
                     b.search.clear();
@@ -968,11 +1036,34 @@ impl App {
                     base: b.cwd.clone(),
                     paths,
                     password: b.password.clone(),
+                    codepage: b.codepage,
                 });
             }
             return;
         }
         self.handle_verb("open", paths);
+    }
+
+    /// Closing the window in the middle of a job would cut it off and leave
+    /// its half-written files behind: ask first, then stop it properly.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        let busy = !self.demo && self.queue.busy();
+        if let Some(since) = self.closing {
+            if !busy || since.elapsed() > Duration::from_secs(15) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let let_go = self.closing.is_some_and(|s| !busy || s.elapsed() > Duration::from_secs(15));
+            if busy && !let_go {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_asked = true;
+            }
+        } else if !self.demo && self.close_asked && !busy && self.closing.is_none() {
+            self.close_asked = false;
+        }
     }
 
     // ----------------------------------------------------------------------------------
@@ -1131,6 +1222,9 @@ impl eframe::App for App {
         self.extract_dialog(ctx);
         self.add_dialog(ctx);
         self.convert_dialog(ctx);
+        self.exists_dialog(ctx);
+        self.guard_close(ctx);
+        self.close_dialog(ctx);
         self.about_dialog(ctx);
         self.handle_drop(ctx);
         self.toasts_ui(ctx);

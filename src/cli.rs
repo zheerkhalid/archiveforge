@@ -28,6 +28,8 @@ Commands (also as archiveforge.exe from a terminal):
       --overwrite | --rename | --skip   when a file already exists (default --skip)
       --force            extract even when the archive looks like a decompression bomb
       --no-dates         do not restore file dates
+      --codepage <n>     how to read old names that are not Unicode, e.g. 1256 for
+                         Arabic/Kurdish, 866 for Cyrillic (default: detected; also for l)
   a <archive> <files or folders...> [options]   create (or add to an existing zip/7z/tar)
       -f zip|7z|tar|tgz|txz|tbz2|tzst|gz|xz|bz2|zst|lz4   format (default: from the name)
       -l 0-9             compression level (default 5)
@@ -71,7 +73,7 @@ impl<'a> Args<'a> {
     }
     /// Arguments that are not options or option values.
     fn plain(&self) -> Vec<String> {
-        let takes = ["-o", "-p", "-f", "-l", "--folder", "--split", "--threads", "--exclude"];
+        let takes = ["-o", "-p", "-f", "-l", "--folder", "--split", "--threads", "--exclude", "--codepage"];
         let mut out = Vec::new();
         let mut skip = false;
         for a in self.list {
@@ -186,6 +188,16 @@ fn with_progress<T>(f: impl FnOnce(&Control) -> T) -> T {
     r
 }
 
+/// `--codepage 1256`.
+fn codepage(args: &Args) -> Result<Option<u32>, String> {
+    let Some(v) = args.value("--codepage") else { return Ok(None) };
+    let known = |cp: &u32| *cp == 65001 || crate::codepage::CANDIDATES.iter().any(|(c, _)| c == cp);
+    v.parse().ok().filter(known).map(Some).ok_or_else(|| {
+        let list: Vec<String> = crate::codepage::CANDIDATES.iter().map(|(c, _)| c.to_string()).collect();
+        format!("\"{v}\" is not a code page ArchiveForge knows ({}, 65001).", list.join(", "))
+    })
+}
+
 fn one(plain: &[String], what: &str) -> Result<PathBuf, String> {
     plain.first().map(PathBuf::from).ok_or_else(|| format!("Which {what}?\n\n{USAGE}"))
 }
@@ -212,12 +224,13 @@ fn cmd_extract(args: &Args, plain: &[String]) -> Result<i32, String> {
         _ => FolderMode::Smart,
     };
     o.keep_dates = !args.has("--no-dates");
+    o.codepage = codepage(args)?;
     let prompt = CliPrompt {
         password: o.password.clone(),
         force: args.has("--force"),
     };
     let rep = with_progress(|ctl| {
-        let (mut r, pw) = jobs::open_with_password(&archive, o.password.clone(), &prompt)?;
+        let (mut r, pw) = jobs::open_archive(&archive, o.password.clone(), o.codepage, &prompt)?;
         o.password = pw;
         extract::extract(r.as_mut(), &o, &prompt, ctl)
     })
@@ -325,6 +338,10 @@ fn cmd_add(args: &Args, plain: &[String]) -> Result<i32, String> {
         }
     };
     let r = with_progress(|ctl| jobs::run(&kind, &prompt, ctl, &jobs::PasswordPolicy::default())).map_err(|e| e.to_string())?;
+    let unreadable = match &r {
+        jobs::JobResult::Created(c) | jobs::JobResult::Changed(c) => c.unreadable,
+        _ => 0,
+    };
     match r {
         jobs::JobResult::Created(c) => {
             for f in &c.files {
@@ -340,9 +357,15 @@ fn cmd_add(args: &Args, plain: &[String]) -> Result<i32, String> {
                 println!("  skipped: {s}");
             }
         }
-        _ => println!("Updated {}", target.display()),
+        jobs::JobResult::Changed(c) => {
+            println!("Updated {}", target.display());
+            for s in &c.skipped {
+                println!("  skipped: {s}");
+            }
+        }
+        _ => {}
     }
-    Ok(0)
+    Ok(if unreadable > 0 { 2 } else { 0 })
 }
 
 fn cmd_test(args: &Args, plain: &[String]) -> Result<i32, String> {
@@ -376,7 +399,7 @@ fn cmd_list(args: &Args, plain: &[String]) -> Result<i32, String> {
         password: pw.clone(),
         force: true,
     };
-    let (r, _) = jobs::open_with_password(&archive, pw, &prompt).map_err(|e| e.to_string())?;
+    let (r, _) = jobs::open_archive(&archive, pw, codepage(args)?, &prompt).map_err(|e| e.to_string())?;
     let info = r.info();
     println!(
         "{}  {}{}{}",
@@ -442,9 +465,16 @@ fn cmd_convert(args: &Args, plain: &[String]) -> Result<i32, String> {
         password: pw,
         delete_after: false,
     };
-    with_progress(|ctl| jobs::run(&kind, &prompt, ctl, &jobs::PasswordPolicy::default())).map_err(|e| e.to_string())?;
+    let r = with_progress(|ctl| jobs::run(&kind, &prompt, ctl, &jobs::PasswordPolicy::default())).map_err(|e| e.to_string())?;
     println!("Converted into {}", target.display());
-    Ok(0)
+    let lost = match r {
+        jobs::JobResult::Created(c) => c.skipped,
+        _ => Vec::new(),
+    };
+    for s in &lost {
+        println!("  not converted: {s}");
+    }
+    Ok(if lost.is_empty() { 0 } else { 2 })
 }
 
 fn cmd_hash(plain: &[String]) -> Result<i32, String> {

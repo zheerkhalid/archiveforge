@@ -94,16 +94,17 @@ fn read_local(file: &mut File, at: u64) -> Option<LocalHeader> {
 }
 
 /// Decompresses one entry into `out`; returns (compressed length, crc, size).
-fn decode_entry(file: &mut File, h: &LocalHeader, next: Option<u64>, out: &mut dyn Write, ctl: &Control) -> Result<(u64, u32, u64), String> {
+fn decode_entry(file: &mut File, h: &LocalHeader, out: &mut dyn Write, ctl: &Control) -> Result<(u64, u32, u64), String> {
     file.seek(SeekFrom::Start(h.data_at)).map_err(|e| e.to_string())?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let known = !h.has_descriptor() || h.compressed > 0;
     let limit = if known {
         h.compressed
     } else {
-        next.unwrap_or(file_len).saturating_sub(h.data_at)
+        // The compressed data itself says where it ends.
+        file_len.saturating_sub(h.data_at)
     };
-    if h.data_at + limit > file_len {
+    if h.data_at.saturating_add(limit) > file_len {
         return Err("its data is cut off".into());
     }
     let src = Counting {
@@ -112,9 +113,13 @@ fn decode_entry(file: &mut File, h: &LocalHeader, next: Option<u64>, out: &mut d
     };
     let mut crc = crc32fast::Hasher::new();
     let mut size = 0u64;
+    let declared = if h.has_descriptor() { u64::MAX } else { h.size };
     let mut sink = |buf: &[u8]| -> io::Result<()> {
         crc.update(buf);
         size += buf.len() as u64;
+        if size > declared {
+            return Err(io::Error::other("it is larger than the archive says"));
+        }
         out.write_all(buf)
     };
     let used = match h.method {
@@ -191,13 +196,19 @@ pub fn repair_zip(src: &Path, output: &Path, ctl: &Control) -> ArcResult<RepairR
         output: output.to_path_buf(),
         ..Default::default()
     };
+    let scratch = crate::sys::work_dir("repair");
     let result = (|| -> ArcResult<()> {
         let mut zw = zip::ZipWriter::new(io::BufWriter::new(File::create(&tmp)?));
-        let scratch = crate::sys::work_dir("repair");
         fs::create_dir_all(&scratch)?;
         let mut seen = std::collections::HashSet::new();
-        for (k, h) in headers.iter().enumerate() {
+        // Up to here the file belongs to entries already rescued: headers in
+        // between are those of a zip packed inside this one.
+        let mut covered = 0u64;
+        for h in &headers {
             ctl.check()?;
+            if h.at < covered {
+                continue;
+            }
             let name = if h.flags & (1 << 11) != 0 {
                 String::from_utf8_lossy(&h.name).into_owned()
             } else {
@@ -215,10 +226,9 @@ pub fn repair_zip(src: &Path, output: &Path, ctl: &Control) -> ArcResult<RepairR
                 }
                 continue;
             }
-            let next = headers.get(k + 1).map(|n| n.at);
             let part = scratch.join("entry.bin");
             let mut out = io::BufWriter::new(File::create(&part)?);
-            let decoded = decode_entry(&mut file, h, next, &mut out, ctl);
+            let decoded = decode_entry(&mut file, h, &mut out, ctl);
             drop(out);
             match decoded {
                 Ok((used, crc, size)) => {
@@ -231,6 +241,7 @@ pub fn repair_zip(src: &Path, output: &Path, ctl: &Control) -> ArcResult<RepairR
                         report.lost.push((name, "its size does not match".into()));
                         continue;
                     }
+                    covered = h.data_at + used;
                     let mut unique = name.clone();
                     let mut n = 2;
                     while !seen.insert(unique.clone()) {
@@ -255,11 +266,11 @@ pub fn repair_zip(src: &Path, output: &Path, ctl: &Control) -> ArcResult<RepairR
             }
             ctl.add_done(h.compressed);
         }
-        let _ = fs::remove_dir_all(&scratch);
         let mut w = zw.finish().map_err(crate::formats::zipfmt::map_zip_err)?;
         w.flush()?;
         Ok(())
     })();
+    let _ = fs::remove_dir_all(&scratch);
     match result {
         Ok(()) if report.recovered.is_empty() => {
             let _ = fs::remove_file(&tmp);

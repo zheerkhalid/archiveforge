@@ -6,7 +6,7 @@ use super::app::{App, Msg};
 use super::dialogs::ExtractDlg;
 use super::theme::{pal, regular, semibold, Icon};
 use super::widgets;
-use crate::extract::{Collision, ExtractOptions, FolderMode, NoPrompt};
+use crate::extract::{Collision, ExtractOptions, FolderMode, NoPrompt, Prompt};
 use crate::formats::{self, OpenOptions};
 use crate::jobs::JobKind;
 use crate::model::{ArchiveInfo, Control, EntryKind};
@@ -15,6 +15,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, CornerRadius, Frame, Key, Layout, Margin, Rect, RichText, Sense,
     Stroke, TextureHandle, Ui,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,9 +60,16 @@ pub enum SortKey {
     Modified,
 }
 
+/// Folder, search text, order.
+type RowKey = (String, String, SortKey, bool);
+
 pub struct Browser {
     pub info: ArchiveInfo,
     pub password: Option<String>,
+    /// The code page chosen for legacy names (`None`: the detected one).
+    pub codepage: Option<u32>,
+    /// The rows last computed, and for what.
+    cache: RefCell<Option<(RowKey, Vec<usize>)>>,
     /// The folder shown, `/`-separated ("" is the top).
     pub cwd: String,
     pub nodes: Vec<Node>,
@@ -185,6 +193,8 @@ impl Browser {
         Browser {
             info,
             password,
+            codepage: None,
+            cache: RefCell::new(None),
             cwd,
             nodes,
             by_path,
@@ -214,8 +224,27 @@ impl Browser {
         self.anchor = Some(path.to_string());
     }
 
+    /// Goes back to a folder after the archive was read again.
+    pub fn show_folder(&mut self, path: &str) {
+        if path.is_empty() || self.by_path.get(path).map(|i| self.nodes[*i].dir).unwrap_or(false) {
+            self.cwd = path.to_string();
+        }
+    }
+
     /// The rows shown: the folder's children, or search hits anywhere.
     fn rows(&self) -> Vec<usize> {
+        let key = (self.cwd.clone(), self.search.clone(), self.sort, self.descending);
+        if let Some((k, v)) = &*self.cache.borrow() {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = self.find_rows();
+        *self.cache.borrow_mut() = Some((key, v.clone()));
+        v
+    }
+
+    fn find_rows(&self) -> Vec<usize> {
         let mut v: Vec<usize> = if self.search.trim().is_empty() {
             self.children.get(&self.cwd).cloned().unwrap_or_default()
         } else {
@@ -243,7 +272,17 @@ impl Browser {
         }
         let mut out = Vec::new();
         for n in &self.nodes {
-            let hit = self.selected.iter().any(|s| n.path == *s || n.path.starts_with(&format!("{s}/")));
+            // The row itself or any folder above it.
+            let mut at = n.path.as_str();
+            let hit = loop {
+                if self.selected.contains(at) {
+                    break true;
+                }
+                at = parent_of(at);
+                if at.is_empty() {
+                    break false;
+                }
+            };
             if hit {
                 if let Some(id) = n.entry {
                     out.push(id);
@@ -351,7 +390,7 @@ impl App {
     }
 
     /// Starts loading the preview of the selected file.
-    fn request_preview(&mut self) {
+    pub(super) fn request_preview(&mut self) {
         let Some(b) = &self.browser else { return };
         let Some(n) = b.single_file() else {
             self.browser_mut().preview = Preview::None;
@@ -408,14 +447,17 @@ impl App {
         let path = b.info.path.clone();
         let base = parent_of(&n.path).to_string();
         let pw = b.password.clone();
+        let codepage = b.codepage;
+        let archive = path.clone();
+        let policy = self.queue.policy.lock().unwrap().clone();
         let tx = self.ask_tx.clone();
         let wake = self.wake();
         let saved = self.saved_passwords();
         self.spawn(move |send| {
             let dir = crate::shell::fresh_temp("open");
             let prompt = crate::jobs::AskPrompt::new(tx, wake, saved, Control::new());
-            let r = (|| -> Result<PathBuf, String> {
-                let mut r = formats::open(&path, &OpenOptions { password: pw.clone(), codepage: None }).map_err(|e| e.to_string())?;
+            let r = (|| -> Result<(PathBuf, Option<String>), String> {
+                let mut r = formats::open(&path, &OpenOptions { password: pw.clone(), codepage }).map_err(|e| e.to_string())?;
                 let mut o = ExtractOptions::new(&dir);
                 o.folder = FolderMode::Never;
                 o.only = Some(vec![id]);
@@ -423,6 +465,7 @@ impl App {
                 o.password = pw;
                 o.collision = Collision::Overwrite;
                 let rep = crate::extract::extract(r.as_mut(), &o, &prompt, &Control::new()).map_err(|e| e.to_string())?;
+                crate::jobs::remember(&policy, prompt.keep_password(), &rep.password, &path);
                 if let Some((_, e)) = rep.errors.first() {
                     return Err(e.clone());
                 }
@@ -432,9 +475,10 @@ impl App {
                 std::fs::read_dir(&dir)
                     .ok()
                     .and_then(|mut rd| rd.find_map(|e| e.ok().map(|e| e.path())))
+                    .map(|p| (p, rep.password.clone()))
                     .ok_or_else(|| "The file could not be taken out of the archive.".to_string())
             })();
-            send(Msg::OpenTemp(r));
+            send(Msg::OpenTemp { archive, result: r });
         });
     }
 
@@ -465,7 +509,7 @@ impl App {
         o.collision = Collision::Overwrite;
         let path = b.info.path.clone();
         let pw = b.password.clone();
-        let result = formats::open(&path, &OpenOptions { password: pw, codepage: None })
+        let result = formats::open(&path, &OpenOptions { password: pw, codepage: b.codepage })
             .and_then(|mut r| crate::extract::extract(r.as_mut(), &o, &NoPrompt, &Control::new()));
         match result {
             Ok(_) => {
@@ -491,12 +535,14 @@ impl App {
         let all = b.selected.is_empty();
         let base = b.base();
         let password = b.password.clone();
+        let codepage = b.codepage;
         if smart_here {
             let dest = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             let mut o = self.extract_options(&dest);
             o.only = (!all).then_some(ids);
             o.base = base;
             o.password = password;
+            o.codepage = codepage;
             self.push_job(JobKind::Extract {
                 archive,
                 opts: o,
@@ -508,6 +554,7 @@ impl App {
             d.only = (!all).then_some(ids);
             d.base = base;
             d.password = password;
+            d.codepage = codepage;
             d.delete_after = false;
             self.extract_dlg = Some(d);
         }
@@ -521,7 +568,10 @@ impl App {
             inputs: Vec::new(),
             base: None,
             remove,
-            opts: self.settings.create.clone(),
+            opts: crate::create::CreateOptions {
+                names_codepage: b.codepage,
+                ..self.settings.create.clone()
+            },
             password: b.password.clone(),
         };
         self.browser_mut().selected.clear();
@@ -542,6 +592,7 @@ impl App {
             base: b.cwd.clone(),
             paths: files,
             password: b.password.clone(),
+            codepage: b.codepage,
         });
     }
 
@@ -659,6 +710,7 @@ impl App {
         let can_change_demo = b.can_change();
         let has_sel = !b.selected.is_empty();
         let mut action: Option<&str> = None;
+        let mut names: Option<Option<u32>> = None;
 
         // Title and actions.
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 52.0), Layout::left_to_right(Align::Center), |ui| {
@@ -709,9 +761,23 @@ impl App {
             if b.info.prefix_bytes > 0 {
                 widgets::badge(ui, "Self-extracting", p.info);
             }
-            if let Some(cp) = b.info.codepage.filter(|c| *c != 65001) {
-                widgets::badge(ui, &format!("Names: {}", crate::codepage::label(cp)), p.slate)
-                    .on_hover_text("The names were stored in an old code page; ArchiveForge detected which one.");
+            if let Some(cp) = b.info.codepage {
+                let shown = |c: u32| if c == 65001 { "Unicode (UTF-8)".to_string() } else { crate::codepage::label(c) };
+                egui::ComboBox::from_id_salt("names-codepage")
+                    .selected_text(RichText::new(format!("Names: {}", shown(cp))).size(12.5))
+                    .width(250.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(b.codepage.is_none(), "Detect").clicked() {
+                            names = Some(None);
+                        }
+                        for c in crate::codepage::CANDIDATES.iter().map(|c| c.0).chain([65001]) {
+                            if ui.selectable_label(b.codepage == Some(c), shown(c)).clicked() {
+                                names = Some(Some(c));
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("This archive does not say how its names were written. If they look wrong, choose another language here; extracting uses the names shown.");
             }
             if !b.info.comment.is_empty() {
                 widgets::badge(ui, &Icon::COMMENT.with("Comment"), p.slate).on_hover_text(b.info.comment.clone());
@@ -787,6 +853,14 @@ impl App {
         // The table.
         self.table(ui);
 
+        if let Some(cp) = names {
+            if self.demo {
+                self.demo_toast();
+            } else if let Some(b) = &self.browser {
+                let (path, pw) = (b.info.path.clone(), b.password.clone());
+                self.open_archive_as(path, pw, cp);
+            }
+        }
         match action {
             Some("extract") => self.extract_selection(false),
             Some("here") => {
