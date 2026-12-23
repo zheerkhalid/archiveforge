@@ -3,6 +3,13 @@
 What changed in each version of ArchiveForge, in plain words.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-23
+
+### Fixed
+
+- An archive holding an impossible date (from a damaged file or a broken program) stopped the whole extraction with an internal error. The file is now extracted, with the nearest date Windows can store.
+- Starting a job in the first seconds after the PC was switched on could fail with an internal error.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

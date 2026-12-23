@@ -2549,3 +2549,40 @@ fn removing_next_to_non_latin_names_works_in_every_format() {
         assert_eq!(left, ["d/日本語のファイル.txt"], "{f}");
     }
 }
+
+#[test]
+fn absurd_dates_in_an_archive_do_not_stop_the_job() {
+    let s = Scratch::new("absurd-dates");
+    let target = s.p("dates.tar");
+    let mut b = tar::Builder::new(fs::File::create(&target).unwrap());
+    let times = [i64::MIN as u64, (-20_000_000_000i64) as u64, i64::MAX as u64, u64::MAX, 1_262_347_200];
+    for (i, t) in times.iter().enumerate() {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_mode(0o644);
+        h.set_mtime(*t);
+        h.set_cksum();
+        b.append_data(&mut h, format!("f{i}.txt"), &b"data"[..]).unwrap();
+    }
+    b.into_inner().unwrap();
+    for e in &formats::open(&target, &OpenOptions::default()).unwrap().info().entries {
+        if let Some(m) = e.modified {
+            crate::util::local_date_text(m); // as the browser shows it
+            crate::util::unix_to_dos(m);
+            crate::util::unix_to_filetime(m);
+        }
+    }
+    let dest = s.p("out");
+    let rep = extract_all(&target, &dest, None).unwrap();
+    assert_eq!(rep.files, times.len() as u64);
+    let good = fs::metadata(dest.join("f4.txt")).unwrap().modified().unwrap();
+    assert!((crate::util::unix_of(good) - 1_262_347_200).abs() <= 2);
+    // Such dates also survive being packed again. (Before 1970 only in release
+    // builds: the tar crate's subtraction trips the debug overflow check.)
+    for n in ["f0.txt", "f1.txt", "f3.txt"] {
+        fs::remove_file(dest.join(n)).unwrap();
+    }
+    for f in [Format::Zip, Format::SevenZ, Format::TarGz] {
+        make(&s.p(&format!("again.{}", f.extension())), std::slice::from_ref(&dest), &opts(f));
+    }
+}

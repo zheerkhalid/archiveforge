@@ -37,9 +37,15 @@ pub fn date_text(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
 }
 
+/// A damaged or made-up archive can hold any number as a date. Windows files
+/// can carry dates from 1601 on; later than the year 9999 nothing shows them.
+fn sane(unix: i64) -> i64 {
+    unix.clamp(-11_644_473_599, 253_402_300_799)
+}
+
 /// Seconds since 1970 (UTC) as local `YYYY-MM-DD HH:MM`.
 pub fn local_date_text(unix: i64) -> String {
-    date_text(unix + local_offset())
+    date_text(sane(unix) + local_offset())
 }
 
 /// Seconds to add to UTC to get local time, right now.
@@ -80,7 +86,7 @@ pub fn dos_to_unix(date: u16, time: u16) -> Option<i64> {
 
 /// Seconds since 1970 UTC as a DOS date and time in local time.
 pub fn unix_to_dos(unix: i64) -> (u16, u16) {
-    let local = unix + local_offset();
+    let local = sane(unix) + local_offset();
     let days = local.div_euclid(86400);
     let rem = local.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
@@ -99,7 +105,7 @@ pub fn filetime_to_unix(ft: u64) -> Option<i64> {
 }
 
 pub fn unix_to_filetime(unix: i64) -> u64 {
-    ((unix + 11_644_473_600).max(0) as u64) * 10_000_000
+    ((sane(unix) + 11_644_473_600) as u64) * 10_000_000
 }
 
 pub fn unix_of(t: SystemTime) -> i64 {
@@ -110,6 +116,7 @@ pub fn unix_of(t: SystemTime) -> i64 {
 }
 
 pub fn system_time(unix: i64) -> SystemTime {
+    let unix = sane(unix);
     if unix >= 0 {
         UNIX_EPOCH + Duration::from_secs(unix as u64)
     } else {

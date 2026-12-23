@@ -534,7 +534,10 @@ impl Rate {
     }
 
     pub fn sample(&mut self, done: u64, paused: bool) {
-        let now = Instant::now();
+        self.sample_at(Instant::now(), done, paused);
+    }
+
+    fn sample_at(&mut self, now: Instant, done: u64, paused: bool) {
         if paused {
             self.paused_at.get_or_insert(now);
             return;
@@ -547,9 +550,11 @@ impl Rate {
             }
         }
         self.samples.push((now, done));
-        let keep = now - Duration::from_secs(5);
-        while self.samples.len() > 2 && self.samples[0].0 < keep {
-            self.samples.remove(0);
+        // The clock starts with the PC: right after that there is no "5 s ago".
+        if let Some(keep) = now.checked_sub(Duration::from_secs(5)) {
+            while self.samples.len() > 2 && self.samples[0].0 < keep {
+                self.samples.remove(0);
+            }
         }
     }
 
@@ -574,6 +579,23 @@ impl Rate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_is_measured_right_after_the_pc_was_started() {
+        // The earliest moment this PC can name: a clock that began just now.
+        let mut boot = Instant::now();
+        let mut step = Duration::from_secs(1 << 40);
+        while step > Duration::from_millis(1) {
+            match boot.checked_sub(step) {
+                Some(b) => boot = b,
+                None => step /= 2,
+            }
+        }
+        let mut r = Rate::new();
+        r.sample_at(boot, 0, false);
+        r.sample_at(boot + Duration::from_secs(1), 1000, false);
+        assert!((r.speed() - 1000.0).abs() < 1.0);
+    }
 
     #[test]
     fn formats_parse_and_paths_normalise() {
